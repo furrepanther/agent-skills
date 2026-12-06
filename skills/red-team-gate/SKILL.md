@@ -132,11 +132,16 @@ task-scoped temporary config from the current reviewer template, add one
 wrapper and local inference route before Grumpy. Keep the exact config and
 result under the task's `/tmp` evidence directory. Never edit the canonical
 packet after attestation; any changed input requires a fresh builder output.
-All substantive lanes must resolve `local-inference-11888` to the current
-canonical local model `Qwen3.8-31B-Looping-Transformer-Ablit-Heretic-ARA-Uncensored.IQ4_XS.gguf`,
-as verified by fresh router discovery and per-lane route receipts. No cloud
-processing or 4B fallback can satisfy this gate. A future model change must be
-reflected in this contract and revalidated before gate execution.
+All substantive lanes use the local worker alias defined by
+`primus_inference_mode.CANONICAL_LOCAL_MODEL`. Primus selects its physical
+model in `/usr/production/brain/model_routing_policy.json` through
+`roles.WORKER.default_model_key` and the selected model's `self_reported_id`.
+Datacube reads that selection through the forwarded router. Before dispatch,
+require the router's `/health` field `worker_model` to match the gate alias and
+its nonempty `physical_worker_model` to appear in `/v1/models`. Record both
+values in the run evidence and verify the local route receipt for each lane.
+A model change requires fresh route verification. Keep physical model names in
+the owning policy and in dated observations only.
 
 ### Canonical packet and lane-coverage contract
 
