@@ -542,6 +542,132 @@ def main() -> int:
     assert "SOURCE_ARTIFACTS" not in snapshot
     grumpy = module.build_grumpy_packet(result, [], 1_800, 500, 120)
     assert "SOURCE_ARTIFACTS" not in grumpy
+
+    # A lane-budget/preflight exception after pointer creation must preserve
+    # the original failure while deleting and verifying its temporary record.
+    pointer = {
+        "memory_id": "preflight-orphan-regression",
+        "entry_id": "preflight-orphan-regression",
+        "record_kind": "temporary_review_evidence",
+        "canonical": False,
+    }
+    registry = module._CREATED_TEMP_EVIDENCE_POINTERS
+    registry.clear()
+    cleanup_calls = []
+    module.write_temporary_evidence_record = lambda _packet: dict(pointer)
+    module.verify_temporary_evidence_pointer = lambda _pointer: None
+    module.full_artifacts_transport_attestation = lambda _packet: None
+    module.purge_temporary_evidence_pointers = lambda pointers: (
+        cleanup_calls.append([item["memory_id"] for item in pointers])
+        or ["preflight-orphan-regression"]
+    )
+
+    def fail_after_pointer_creation():
+        module.ensure_temporary_evidence_pointer(
+            {"FULL_ARTIFACTS": [{"path": "src/example.py", "content": "source bytes"}]},
+            800,
+        )
+        raise ValueError("review packet preflight failed")
+
+    try:
+        module.run_with_temporary_evidence_cleanup(fail_after_pointer_creation)
+    except ValueError as exc:
+        assert str(exc) == "review packet preflight failed"
+    else:
+        raise AssertionError("preflight failure was swallowed")
+    assert cleanup_calls == [["preflight-orphan-regression"]]
+    assert registry == []
+
+    module.ensure_temporary_evidence_pointer(
+        {"FULL_ARTIFACTS": [{"path": "src/example.py", "content": "source bytes"}]},
+        800,
+    )
+    receipt = module.cleanup_created_temporary_evidence_pointers()
+    assert receipt == {
+        "status": "ok",
+        "deleted_record_count": 1,
+        "pointer_ids": ["preflight-orphan-regression"],
+    }
+    assert registry == []
+
+    # Concurrent normal/error cleanup must not issue duplicate exact deletes.
+    module.ensure_temporary_evidence_pointer(
+        {"FULL_ARTIFACTS": [{"path": "src/example.py", "content": "source bytes"}]},
+        800,
+    )
+    cleanup_started = module.threading.Event()
+    allow_cleanup_to_finish = module.threading.Event()
+    concurrent_cleanup_calls = []
+    cleanup_results = []
+
+    def blocking_cleanup(pointers):
+        concurrent_cleanup_calls.append([item["memory_id"] for item in pointers])
+        cleanup_started.set()
+        assert allow_cleanup_to_finish.wait(2), "cleanup test did not release its blocked worker"
+        return ["preflight-orphan-regression"]
+
+    module.purge_temporary_evidence_pointers = blocking_cleanup
+    first_cleanup = module.threading.Thread(
+        target=lambda: cleanup_results.append(module.cleanup_created_temporary_evidence_pointers())
+    )
+    second_cleanup = module.threading.Thread(
+        target=lambda: cleanup_results.append(module.cleanup_created_temporary_evidence_pointers())
+    )
+    first_cleanup.start()
+    assert cleanup_started.wait(2), "first cleanup did not enter the purge routine"
+    second_cleanup.start()
+    allow_cleanup_to_finish.set()
+    first_cleanup.join(2)
+    second_cleanup.join(2)
+    assert not first_cleanup.is_alive() and not second_cleanup.is_alive()
+    assert len(concurrent_cleanup_calls) == 1
+    assert sorted(item["status"] for item in cleanup_results) == ["not_needed", "ok"]
+    assert registry == []
+
+    # The pointer is registered before its first readback verification, so a
+    # verification failure still reaches the exception cleanup path.
+    registry.clear()
+    verification_calls = []
+
+    def fail_first_pointer_verification(_pointer):
+        verification_calls.append("verify")
+        if len(verification_calls) == 1:
+            raise ValueError("pointer readback verification failed")
+
+    module.verify_temporary_evidence_pointer = fail_first_pointer_verification
+    cleanup_calls.clear()
+    module.purge_temporary_evidence_pointers = lambda pointers: (
+        cleanup_calls.append([item["memory_id"] for item in pointers])
+        or ["preflight-orphan-regression"]
+    )
+    try:
+        module.run_with_temporary_evidence_cleanup(
+            lambda: module.ensure_temporary_evidence_pointer(
+                {"FULL_ARTIFACTS": [{"path": "src/example.py", "content": "source bytes"}]},
+                800,
+            )
+        )
+    except ValueError as exc:
+        assert str(exc) == "pointer readback verification failed"
+    else:
+        raise AssertionError("pointer verification failure was swallowed")
+    assert cleanup_calls == [["preflight-orphan-regression"]]
+    assert registry == []
+
+    registry.clear()
+    module.write_temporary_evidence_record = lambda _packet: dict(pointer)
+    module.purge_temporary_evidence_pointers = lambda _pointers: (_ for _ in ()).throw(
+        OSError("Memory Fabric unavailable")
+    )
+    try:
+        module.run_with_temporary_evidence_cleanup(fail_after_pointer_creation)
+    except ValueError as exc:
+        assert str(exc) == "review packet preflight failed"
+        assert any("Memory Fabric unavailable" in note for note in getattr(exc, "__notes__", []))
+    else:
+        raise AssertionError("preflight failure was swallowed when cleanup also failed")
+    assert registry == [pointer], "failed cleanup must retain its exact retry identity"
+    registry.clear()
     print("source-complete-pointer: pass")
     return 0
 

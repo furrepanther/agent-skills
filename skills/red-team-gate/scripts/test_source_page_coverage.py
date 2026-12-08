@@ -135,6 +135,62 @@ def main() -> int:
         "source page over configured byte cap",
     )
 
+    # Source pages must fit the serialized lane envelope too. Control-heavy
+    # UTF-8 text expands substantially when embedded in the JSON reviewer
+    # packet, even when its raw bytes stay below the page byte cap.
+    escaped_content = ('"\\\x00\n' * 12_000)
+    escaped_artifact = {
+        "path": "repo/escaped.txt",
+        "content": escaped_content,
+        "file_sha256_full": MODULE._source_content_sha256(
+            escaped_content, "repo/escaped.txt"
+        ),
+        "size_bytes": len(escaped_content.encode("utf-8")),
+    }
+    escaped_pointer = {
+        "memory_id": "serialized-page-budget-test",
+        "source_packet_sha256": "d" * 64,
+        "record_kind": "temporary_review_evidence",
+        "canonical": False,
+    }
+    escaped_packet = {
+        "TASK": "Review escaped source delivery safely.",
+        "ACCEPTANCE_CRITERIA": [
+            {"id": "AC-001", "text": "Review the complete supplied source bytes."}
+        ],
+        "DIFF_OR_FILES": [{"path": "repo/escaped.txt", "change": "modified"}],
+        "TESTS": ["T-001|assertion=source page budget checked|status=PASS"],
+        "EVIDENCE": [],
+        "KNOWN_CONSTRAINTS": [],
+        "OUT_OF_SCOPE": [],
+        "FULL_ARTIFACTS": [escaped_artifact],
+        "PROVENANCE": {"temporary_evidence_pointer": escaped_pointer},
+    }
+    escaped_packet["PROVENANCE"]["full_artifacts_transport"] = (
+        MODULE.full_artifacts_transport_attestation(escaped_packet)
+    )
+    escaped_pages = MODULE._source_review_pages_from_artifacts(
+        [escaped_artifact]
+    )
+    escaped_samples, escaped_samples_sha256 = MODULE._source_file_samples_from_artifacts(
+        [escaped_artifact]
+    )
+    MODULE.validate_source_review_page_sequence(escaped_pages)
+    assert len(escaped_pages) > 1
+    for page in escaped_pages:
+        assert len(MODULE.json.dumps(
+            page, ensure_ascii=False, separators=(",", ":")
+        )) <= MODULE.SOURCE_REVIEW_PAGE_MAX_JSON_CHARS
+        lane_packet = MODULE.compact_single_lane_packet(
+            escaped_packet,
+            56_000,
+            source_page=page,
+            source_samples=escaped_samples,
+            source_samples_sha256=escaped_samples_sha256,
+            lane_id="serialized_page_budget_test",
+        )
+        assert MODULE.checker_user_content_chars(lane_packet) <= 56_000
+
     calls: list[int] = []
     old_compatible = MODULE.compatible_lane_packets_for_budget
     try:

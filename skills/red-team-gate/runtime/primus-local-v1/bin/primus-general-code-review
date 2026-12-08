@@ -41,6 +41,8 @@ LOGGER = logging.getLogger(__name__)
 
 _COMMON_MCP_CLIENT: Any | None = None
 _COMMON_MCP_CLIENT_LOCK = threading.RLock()
+_CREATED_TEMP_EVIDENCE_POINTERS: list[dict[str, Any]] = []
+_CREATED_TEMP_EVIDENCE_POINTERS_LOCK = threading.RLock()
 
 
 RUNTIME_ROOT = Path(os.getenv("PRIMUS_RED_TEAM_GATE_ROOT", Path(__file__).resolve().parent.parent))
@@ -88,6 +90,10 @@ TEMP_EVIDENCE_CHUNK_ENVELOPE_SCHEMA = "temporary_review_evidence_chunk_v1"
 # not fit together. The wrapper records and verifies full page coverage before
 # it can report a clean lane or final gate.
 SOURCE_REVIEW_PAGE_MAX_BYTES = 40_000
+# Page bytes are embedded inside a JSON review packet. Bound the serialized
+# page too, because quotes, backslashes, and control characters can expand
+# several-fold and overflow the validated lane envelope despite a safe byte cap.
+SOURCE_REVIEW_PAGE_MAX_JSON_CHARS = 28_000
 SOURCE_REVIEW_PAGE_SCHEMA = "source_review_page_v1"
 # A three-byte prefix (for example ``#!/`` or ``\"\"\"``) is not useful
 # reviewer-visible source evidence and is routinely misread as metadata-only
@@ -1241,25 +1247,42 @@ def _source_review_pages_from_artifacts(
         offset = 0
         while offset < len(encoded):
             end = min(offset + page_bytes, len(encoded))
-            while end > offset:
-                try:
-                    page_content = encoded[offset:end].decode("utf-8")
+            while True:
+                while end > offset:
+                    try:
+                        page_content = encoded[offset:end].decode("utf-8")
+                        break
+                    except UnicodeDecodeError:
+                        end -= 1
+                if end <= offset:
+                    raise ValueError(f"source page hydration could not preserve UTF-8 boundary for {path}")
+                page = {
+                    "schema": SOURCE_REVIEW_PAGE_SCHEMA,
+                    "path": path,
+                    "file_sha256_full": file_digest,
+                    "byte_start": offset,
+                    "byte_end": end,
+                    "content": page_content,
+                    "page_sha256_full": hashlib.sha256(page_content.encode("utf-8")).hexdigest(),
+                    "size_bytes": len(page_content.encode("utf-8")),
+                    "complete_file": offset == 0 and end == len(encoded),
+                }
+                size_probe = dict(page, page_index=999_999_999, page_count=999_999_999)
+                serialized_chars = len(json.dumps(
+                    size_probe, ensure_ascii=False, separators=(",", ":")
+                ))
+                if serialized_chars <= SOURCE_REVIEW_PAGE_MAX_JSON_CHARS:
                     break
-                except UnicodeDecodeError:
-                    end -= 1
-            if end <= offset:
-                raise ValueError(f"source page hydration could not preserve UTF-8 boundary for {path}")
-            pages.append({
-                "schema": SOURCE_REVIEW_PAGE_SCHEMA,
-                "path": path,
-                "file_sha256_full": file_digest,
-                "byte_start": offset,
-                "byte_end": end,
-                "content": page_content,
-                "page_sha256_full": hashlib.sha256(page_content.encode("utf-8")).hexdigest(),
-                "size_bytes": len(page_content.encode("utf-8")),
-                "complete_file": offset == 0 and end == len(encoded),
-            })
+                span = end - offset
+                if span <= 256:
+                    raise ValueError(
+                        f"source review page metadata exceeds serialized budget for {path}"
+                    )
+                end = offset + max(
+                    256,
+                    int(span * SOURCE_REVIEW_PAGE_MAX_JSON_CHARS / serialized_chars),
+                )
+            pages.append(page)
             offset = end
     page_count = len(pages)
     if not page_count:
@@ -1316,8 +1339,12 @@ def validate_source_review_page_sequence(pages: list[dict[str, Any]]) -> list[di
             encoded = content.encode("utf-8")
         except UnicodeEncodeError as exc:
             raise ValueError(f"source page {expected_index} is not valid UTF-8") from exc
+        serialized_page_chars = len(json.dumps(
+            page, ensure_ascii=False, separators=(",", ":")
+        ))
         if (
             len(encoded) > SOURCE_REVIEW_PAGE_MAX_BYTES
+            or serialized_page_chars > SOURCE_REVIEW_PAGE_MAX_JSON_CHARS
             or size != len(encoded)
             or end - start != size
             or start < 0
@@ -4174,6 +4201,15 @@ def ensure_temporary_evidence_pointer(packet: dict[str, Any], max_review_chars: 
         provenance["pointer_verified"] = True
         return candidate
     pointer = write_temporary_evidence_record(candidate)
+    # Register immediately after the writer returns, before verification or
+    # lane-budget preflight can raise. The CLI boundary drains this registry on
+    # both normal completion and every exceptional exit.
+    with _CREATED_TEMP_EVIDENCE_POINTERS_LOCK:
+        if not any(
+            existing.get("memory_id") == pointer.get("memory_id")
+            for existing in _CREATED_TEMP_EVIDENCE_POINTERS
+        ):
+            _CREATED_TEMP_EVIDENCE_POINTERS.append(deep_copy_json(pointer))
     # The writer is a trust boundary: never carry a returned ID into a compact
     # lane until the exact record, digests, and retention metadata have been
     # revalidated on the read path.
@@ -4275,6 +4311,29 @@ def purge_temporary_evidence_pointers(
         )
         deleted.append(memory_id)
     return deleted
+
+
+def cleanup_created_temporary_evidence_pointers() -> dict[str, Any]:
+    """Delete and verify every temporary pointer created by this process."""
+    # Keep the registry lock through deletion so concurrent normal/exceptional
+    # cleanup paths cannot issue duplicate deletes or lose a live pointer.
+    with _CREATED_TEMP_EVIDENCE_POINTERS_LOCK:
+        pointers = list(_CREATED_TEMP_EVIDENCE_POINTERS)
+        if not pointers:
+            return {"status": "not_needed", "deleted_record_count": 0, "pointer_ids": []}
+        deleted_ids = purge_temporary_evidence_pointers(pointers)
+        expected_root_ids = [str(pointer["memory_id"]) for pointer in pointers]
+        if not set(expected_root_ids).issubset(set(deleted_ids)):
+            raise RuntimeError("temporary evidence cleanup did not confirm every root pointer deletion")
+        remaining = {str(pointer.get("memory_id")) for pointer in _CREATED_TEMP_EVIDENCE_POINTERS}
+        if not set(expected_root_ids).issubset(remaining):
+            raise RuntimeError("temporary evidence cleanup registry changed during cleanup")
+        _CREATED_TEMP_EVIDENCE_POINTERS.clear()
+    return {
+        "status": "ok",
+        "deleted_record_count": len(deleted_ids),
+        "pointer_ids": expected_root_ids,
+    }
 
 
 def purge_partial_temporary_evidence(
@@ -6196,7 +6255,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> int:
+def _main_impl() -> int:
     parser = build_parser()
     args = parse_inference_args(parser)
 
@@ -7097,6 +7156,22 @@ def main() -> int:
         failed_inline_doc=failed_inline_doc,
     )
 
+    try:
+        temporary_evidence_cleanup = cleanup_created_temporary_evidence_pointers()
+    except Exception as exc:
+        with _CREATED_TEMP_EVIDENCE_POINTERS_LOCK:
+            unresolved_pointer_ids = [
+                str(pointer.get("memory_id"))
+                for pointer in _CREATED_TEMP_EVIDENCE_POINTERS
+            ]
+        temporary_evidence_cleanup = {
+            "status": "failed",
+            "error": f"{type(exc).__name__}: {exc}",
+            "pointer_ids": unresolved_pointer_ids,
+        }
+        final_decision = "insufficient_evidence"
+        reasons.append("temporary source-evidence cleanup was not verified")
+
     consolidated = {
         "artifact": "primus-general-code-review-result-v0.1",
         "input": str(args.input),
@@ -7165,6 +7240,7 @@ def main() -> int:
             "source_page_coverage": inline_doc_source_coverage,
             "summary": " | ".join(inline_doc_summaries),
         },
+        "temporary_evidence_cleanup": temporary_evidence_cleanup,
         "merge_decision": {
             "decision": final_decision,
             "reason": "; ".join(reasons) if reasons else "SDLC lanes and Grumpy found no blocking defect",
@@ -7173,6 +7249,33 @@ def main() -> int:
     write_json(args.output, consolidated)
     print(json.dumps(consolidated, ensure_ascii=False, indent=2, sort_keys=True))
     return final_exit_code(final_decision, grumpy_proc.returncode, failed_sdlc)
+
+
+def run_with_temporary_evidence_cleanup(operation: Any) -> Any:
+    """Ensure preflight and runtime exceptions cannot orphan source pointers."""
+    try:
+        return operation()
+    except BaseException as exc:
+        try:
+            cleanup = cleanup_created_temporary_evidence_pointers()
+            if cleanup.get("status") == "ok":
+                LOGGER.error(
+                    "review gate aborted; removed %s temporary evidence records before re-raising",
+                    cleanup.get("deleted_record_count", 0),
+                )
+        except BaseException as cleanup_exc:
+            message = (
+                "temporary evidence cleanup also failed after review gate error: "
+                f"{type(cleanup_exc).__name__}: {cleanup_exc}"
+            )
+            if hasattr(exc, "add_note"):
+                exc.add_note(message)
+            LOGGER.error(message)
+        raise
+
+
+def main() -> int:
+    return run_with_temporary_evidence_cleanup(_main_impl)
 
 
 if __name__ == "__main__":
