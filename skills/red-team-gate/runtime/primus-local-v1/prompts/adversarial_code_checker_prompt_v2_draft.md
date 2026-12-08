@@ -71,6 +71,22 @@ digest, exact selector, and byte cap. A valid hydrated page is reviewer access
 under the logical continuation protocol; do not demand a duplicate full packet
 solely because more verified pages exist.
 
+Each page-scoped checker request is intentionally a separate call in an ordered
+sequence. The wrapper sends every verified page to this lane and records a
+separate route receipt for each call. Review the actual bytes in the current
+`SOURCE_PAGES[0]`, the complete typed criteria/tests/evidence present in this
+request, and the exact all-file sample receipt. Do not report missing pages,
+missing evidence, or `insufficient_evidence` merely because pages other than
+the current request's one verified page are not included in this request; the
+wrapper validates complete ordered coverage after all page calls. Report a
+source-transport defect only when this request's current page, pointer, digest,
+selector, or receipt is absent, inconsistent, or invalid.
+
+In `DIFF_OR_FILES` complete evidence indexes, `path=x:<path>` means the exact
+path is the text after `x:`; `x` is a full-path marker and is not part of the
+path. The `m:`, `a:`, and `s:` tokens in the prefix table expand their declared
+prefixes. Do not flag an `x:` marker as a path mismatch or unreviewed source.
+
 When `review_packet.SOURCE_FILE_SAMPLES` is present, inspect the actual sample
 bytes for every listed changed path and require the matching all-changed-files
 coverage receipt. This is the bounded source continuation proof when the full

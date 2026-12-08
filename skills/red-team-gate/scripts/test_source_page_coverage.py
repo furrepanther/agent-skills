@@ -59,6 +59,15 @@ def _route_receipt(lane_id: str, page_index: int) -> dict:
 
 
 def main() -> int:
+    checker_prompt = (RUNTIME_ROOT / "prompts" / "adversarial_code_checker_prompt_v2_draft.md").read_text(
+        encoding="utf-8"
+    )
+    checker_prompt = " ".join(checker_prompt.split())
+    assert "Do not report missing pages" in checker_prompt
+    assert "the wrapper validates complete ordered" in checker_prompt
+    assert "coverage after all page calls" in checker_prompt
+    assert "`path=x:<path>` means the exact path is the text after `x:`" in checker_prompt
+
     content = ("αβ source line\n" * 80) + "tail\n"
     digest = MODULE._source_content_sha256(content, "repo/example.py")
     artifact = {
