@@ -4184,6 +4184,49 @@ def ensure_temporary_evidence_pointer(packet: dict[str, Any], max_review_chars: 
     return candidate
 
 
+def _delete_temporary_evidence_exact_and_verify(
+    memory_id: str,
+    entry_id: str,
+    *,
+    reason: str,
+) -> None:
+    """Delete one exact temporary record through the API and prove absence."""
+    response = _memory_api_json(
+        "/memory/delete",
+        {
+            "memory_id": memory_id,
+            "entry_id": entry_id,
+            "user_id": "global",
+            "reason": reason,
+            "origin_tool": "primus-general-code-review",
+        },
+    )
+    result = response.get("result") if isinstance(response.get("result"), dict) else response
+    if (
+        result.get("deleted") is not True
+        or result.get("found") is not True
+        or str(result.get("memory_id") or "").strip() != memory_id
+    ):
+        raise RuntimeError(f"Memory Fabric API cleanup did not confirm deletion of {memory_id}")
+    exact_response = _memory_api_json(
+        "/search",
+        {"query": memory_id, "limit": 10, "user_id": "global", "force_exact": True},
+    )
+    exact_results = _validated_exact_results(
+        exact_response, subject=f"Memory Fabric cleanup verification for {memory_id}"
+    )
+    if any(
+        _exact_projection_identity(
+            item,
+            requested_id=memory_id,
+            subject=f"Memory Fabric cleanup verification for {memory_id}",
+        )
+        is not None
+        for item in exact_results
+    ):
+        raise RuntimeError(f"Memory Fabric cleanup verification still finds {memory_id}")
+
+
 def purge_temporary_evidence_pointers(
     pointers: list[dict[str, Any]],
     *,
@@ -4222,32 +4265,14 @@ def purge_temporary_evidence_pointers(
     for reference in records:
         memory_id = reference["memory_id"]
         entry_id = reference["entry_id"]
-        # Temporary-review pointers identify SimpleMem raw entries. The REST
-        # mutation projection can report them missing while MCP exact lookup
-        # still proves they exist, so delete through the same MCP plane used
-        # for the required post-delete verification.
-        response = _common_mcp_memory_call(
-            "memory_delete",
-            {
-                "memory_id": memory_id,
-                "entry_id": entry_id,
-                "user_id": "global",
-                "reason": "temporary review evidence no longer needed",
-                "origin_tool": "primus-general-code-review",
-            },
+        # The MCP gateway does not advertise a memory_delete tool. Use its
+        # canonical exact-ID Memory API and fail closed on either receipt or
+        # post-delete readback mismatch.
+        _delete_temporary_evidence_exact_and_verify(
+            memory_id,
+            entry_id,
+            reason="temporary review evidence no longer needed",
         )
-        result = response.get("result") if isinstance(response.get("result"), dict) else response
-        # Fail closed: only explicit deleted=true and found=true are accepted.
-        if result.get("deleted") is not True or result.get("found") is not True:
-            raise RuntimeError(f"Memory Fabric MCP cleanup did not delete {memory_id}")
-        # Re-read through MCP so REST projection drift cannot fake cleanup success.
-        try:
-            _memory_exact_result(memory_id)
-        except RuntimeError as exc:
-            if "did not find" not in str(exc):
-                raise
-        else:
-            raise RuntimeError(f"Memory Fabric cleanup verification still finds {memory_id}")
         deleted.append(memory_id)
     return deleted
 
@@ -4335,26 +4360,11 @@ def purge_partial_temporary_evidence(
     deleted: list[str] = []
     for reference in records:
         memory_id = reference["memory_id"]
-        response = _common_mcp_memory_call(
-            "memory_delete",
-            {
-                "memory_id": memory_id,
-                "entry_id": reference["entry_id"],
-                "user_id": "global",
-                "reason": "partial temporary review evidence no longer needed",
-                "origin_tool": "primus-general-code-review",
-            },
+        _delete_temporary_evidence_exact_and_verify(
+            memory_id,
+            reference["entry_id"],
+            reason="partial temporary review evidence no longer needed",
         )
-        result = response.get("result") if isinstance(response.get("result"), dict) else response
-        if result.get("deleted") is not True or result.get("found") is not True:
-            raise RuntimeError(f"Memory Fabric partial cleanup did not delete {memory_id}")
-        try:
-            _memory_exact_result(memory_id)
-        except RuntimeError as exc:
-            if "did not find" not in str(exc):
-                raise
-        else:
-            raise RuntimeError(f"Memory Fabric partial cleanup still finds {memory_id}")
         deleted.append(memory_id)
     return deleted
 

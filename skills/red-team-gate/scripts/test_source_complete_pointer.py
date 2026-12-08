@@ -69,6 +69,124 @@ def main() -> int:
         module._memory_api_json = saved_memory_api_json
         module._common_mcp_memory_call = saved_common_mcp_memory_call
 
+    # Cleanup must use the supported exact-ID Memory API. The old guessed
+    # memory_delete MCP tool was not advertised by the gateway and left review
+    # pointers behind after a successful gate run.
+    saved_memory_api_json = module._memory_api_json
+    saved_verify_pointer = module.verify_temporary_evidence_pointer
+    cleanup_calls = []
+
+    def fake_cleanup_api(path, payload):
+        cleanup_calls.append((path, dict(payload)))
+        if path == "/memory/delete":
+            return {
+                "status": "ok",
+                "found": True,
+                "deleted": True,
+                "memory_id": payload["memory_id"],
+            }
+        if path == "/search":
+            return {"status": "ok", "count": 0, "total_available": 0, "results": []}
+        raise AssertionError(f"unexpected Memory API route: {path}")
+
+    module._memory_api_json = fake_cleanup_api
+    module.verify_temporary_evidence_pointer = lambda _pointer: None
+    try:
+        deleted_ids = module.purge_temporary_evidence_pointers(
+            [
+                {
+                    "memory_id": "temporary-root-1",
+                    "entry_id": "temporary-root-1",
+                    "record_kind": "temporary_review_evidence",
+                    "canonical": False,
+                }
+            ]
+        )
+        assert deleted_ids == ["temporary-root-1"]
+        assert [path for path, _payload in cleanup_calls] == ["/memory/delete", "/search"]
+        assert cleanup_calls[0][1]["memory_id"] == "temporary-root-1"
+        assert cleanup_calls[1][1]["query"] == "temporary-root-1"
+        assert cleanup_calls[1][1]["force_exact"] is True
+    finally:
+        module._memory_api_json = saved_memory_api_json
+        module.verify_temporary_evidence_pointer = saved_verify_pointer
+
+    saved_memory_api_json = module._memory_api_json
+    saved_memory_exact_result = module._memory_exact_result
+    saved_memory_record_content = module._memory_record_content
+    saved_require_temporary_record_proof = module._require_temporary_record_proof
+    saved_verify_optional_temporary_metadata = module._verify_optional_temporary_metadata
+    partial_envelope = {
+        "temporary": True,
+        "canonical": False,
+        "retention_verified": True,
+        "record_kind": "temporary_review_evidence_chunk",
+        "storage_format": module.TEMP_EVIDENCE_CHUNK_MANIFEST_SCHEMA,
+    }
+    partial_content = json.dumps(partial_envelope, sort_keys=True)
+    partial_digest = module._text_sha256(partial_content)
+    partial_calls = []
+
+    def fake_partial_api(path, payload):
+        partial_calls.append((path, dict(payload)))
+        if path == "/memory/delete":
+            return {"status": "ok", "found": True, "deleted": True, "memory_id": payload["memory_id"]}
+        if path == "/search":
+            return {"status": "ok", "count": 0, "total_available": 0, "results": []}
+        raise AssertionError(f"unexpected Memory API route: {path}")
+
+    module._memory_api_json = fake_partial_api
+    module._memory_exact_result = lambda *_args, **_kwargs: {"metadata": {}, "content": partial_content}
+    module._memory_record_content = lambda *_args, **_kwargs: partial_content
+    module._require_temporary_record_proof = lambda *_args, **_kwargs: None
+    module._verify_optional_temporary_metadata = lambda *_args, **_kwargs: None
+    try:
+        partial_deleted = module.purge_partial_temporary_evidence(
+            [
+                {
+                    "memory_id": "temporary-child-1",
+                    "entry_id": "temporary-child-1",
+                    "envelope_sha256": partial_digest,
+                }
+            ]
+        )
+        assert partial_deleted == ["temporary-child-1"]
+        assert [path for path, _payload in partial_calls] == ["/memory/delete", "/search"]
+    finally:
+        module._memory_api_json = saved_memory_api_json
+        module._memory_exact_result = saved_memory_exact_result
+        module._memory_record_content = saved_memory_record_content
+        module._require_temporary_record_proof = saved_require_temporary_record_proof
+        module._verify_optional_temporary_metadata = saved_verify_optional_temporary_metadata
+
+    saved_memory_api_json = module._memory_api_json
+    module._memory_api_json = lambda _path, payload: {
+        "status": "ok",
+        "found": True,
+        "deleted": False,
+        "memory_id": payload.get("memory_id"),
+    }
+    module.verify_temporary_evidence_pointer = lambda _pointer: None
+    try:
+        try:
+            module.purge_temporary_evidence_pointers(
+                [
+                    {
+                        "memory_id": "temporary-root-2",
+                        "entry_id": "temporary-root-2",
+                        "record_kind": "temporary_review_evidence",
+                        "canonical": False,
+                    }
+                ]
+            )
+        except RuntimeError as exc:
+            assert "did not confirm deletion" in str(exc)
+        else:
+            raise AssertionError("cleanup accepted a non-deletion API receipt")
+    finally:
+        module._memory_api_json = saved_memory_api_json
+        module.verify_temporary_evidence_pointer = saved_verify_pointer
+
     client_type = module._load_common_mcp_client()
     client_origin = Path(sys.modules[client_type.__module__].__file__).resolve()
     assert client_origin.name == "common_mcp_client.py"
