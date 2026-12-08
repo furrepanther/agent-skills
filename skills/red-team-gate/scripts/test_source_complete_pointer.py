@@ -111,6 +111,165 @@ def main() -> int:
         module._memory_api_json = saved_memory_api_json
         module.verify_temporary_evidence_pointer = saved_verify_pointer
 
+    # A chunked cleanup must resume after interruption midway through child
+    # deletion. Every surviving child is revalidated and every missing child
+    # is proved absent by exact ID before the second pass mutates anything.
+    saved_memory_api_json = module._memory_api_json
+    saved_memory_exact_result = module._memory_exact_result
+    saved_delete = module._delete_temporary_evidence_exact_and_verify
+    purge_after = "2026-12-09T00:00:00Z"
+    packet_sha = "d" * 64
+    full_content = "chunk-zero-content" + "chunk-one-content"
+    content_sha = module._text_sha256(full_content)
+    records = {}
+    child_refs = []
+    for index, child_content in enumerate(("chunk-zero-content", "chunk-one-content")):
+        child_id = f"temporary-resume-child-{index}"
+        child_sha = module._text_sha256(child_content)
+        child_metadata = {
+            "purge_after_utc": purge_after,
+            "parent_content_sha256": content_sha,
+            "parent_packet_sha256": packet_sha,
+            "chunk_index": index,
+            "chunk_count": 2,
+            "chunk_content_sha256": child_sha,
+        }
+        envelope = module._chunk_envelope_content(
+            chunk_content=child_content,
+            chunk_metadata=child_metadata,
+        )
+        envelope_sha = module._text_sha256(envelope)
+        records[child_id] = {
+            "memory_id": child_id,
+            "entry_id": child_id,
+            "content": envelope,
+            "metadata": {
+                "temporary": True,
+                "canonical": False,
+                "retention_verified": True,
+                "record_kind": "temporary_review_evidence_chunk",
+                "storage_format": module.TEMP_EVIDENCE_CHUNK_MANIFEST_SCHEMA,
+                "parent_content_sha256": content_sha,
+                "parent_packet_sha256": packet_sha,
+                "chunk_index": index,
+                "chunk_count": 2,
+                "chunk_content_sha256": child_sha,
+                "purge_after_utc": purge_after,
+            },
+        }
+        child_refs.append({
+            "memory_id": child_id,
+            "entry_id": child_id,
+            "chunk_index": index,
+            "chunk_content_sha256": child_sha,
+            "envelope_sha256": envelope_sha,
+            "char_count": len(child_content),
+            "utf8_bytes": len(child_content.encode("utf-8")),
+        })
+
+    root_id = "temporary-resume-root"
+    manifest_content = module._chunk_manifest_content(
+        content_sha256=content_sha,
+        packet_sha256=packet_sha,
+        purge_after_utc=purge_after,
+        chunks=child_refs,
+    )
+    manifest_sha = module._text_sha256(manifest_content)
+    root_metadata = {
+        "temporary": True,
+        "canonical": False,
+        "record_kind": "temporary_review_evidence",
+        "retention_verified": True,
+        "purge_after_utc": purge_after,
+        "content_sha256": content_sha,
+        "packet_sha256": packet_sha,
+        "storage_format": module.TEMP_EVIDENCE_CHUNK_MANIFEST_SCHEMA,
+        "chunk_count": 2,
+        "manifest_content_sha256": manifest_sha,
+    }
+    records[root_id] = {
+        "memory_id": root_id,
+        "entry_id": root_id,
+        "content": manifest_content,
+        "metadata": root_metadata,
+    }
+    resume_pointer = {
+        "memory_id": root_id,
+        "entry_id": root_id,
+        "record_kind": "temporary_review_evidence",
+        "verified": True,
+        "canonical": False,
+        "retention_verified": True,
+        "source_packet_sha256": packet_sha,
+        "content_sha256": content_sha,
+        "purge_after_utc": purge_after,
+        "storage_format": module.TEMP_EVIDENCE_CHUNK_MANIFEST_SCHEMA,
+        "chunk_count": 2,
+        "manifest_content_sha256": manifest_sha,
+    }
+
+    def resume_api(path, payload):
+        if path == "/search":
+            memory_id = payload["query"]
+            item = records.get(memory_id)
+            return {"status": "ok", "results": [dict(item)] if item else []}
+        if path == "/memory/delete":
+            item = records.pop(payload["memory_id"], None)
+            return {
+                "status": "ok",
+                "found": item is not None,
+                "deleted": item is not None,
+                "memory_id": payload["memory_id"],
+            }
+        raise AssertionError(f"unexpected resume-cleanup route: {path}")
+
+    module._memory_api_json = resume_api
+    module._memory_exact_result = lambda memory_id, **_kwargs: dict(records[memory_id])
+    delete_calls = []
+    interrupted = False
+
+    def interrupt_once(memory_id, entry_id, **kwargs):
+        nonlocal interrupted
+        saved_delete(memory_id, entry_id, **kwargs)
+        delete_calls.append(memory_id)
+        if memory_id == child_refs[0]["memory_id"] and not interrupted:
+            interrupted = True
+            raise RuntimeError("simulated interruption after first child delete")
+
+    module._delete_temporary_evidence_exact_and_verify = interrupt_once
+    try:
+        try:
+            module.purge_temporary_evidence_pointers([resume_pointer])
+        except RuntimeError as exc:
+            assert "simulated interruption" in str(exc)
+        else:
+            raise AssertionError("first cleanup pass did not simulate interruption")
+        assert child_refs[0]["memory_id"] not in records
+        assert root_id in records
+
+        # A bad surviving child must still fail closed before the retry deletes
+        # any remaining records.
+        child_one = records[child_refs[1]["memory_id"]]
+        child_one["metadata"]["canonical"] = True
+        try:
+            module.purge_temporary_evidence_pointers([resume_pointer])
+        except RuntimeError as exc:
+            assert "canonical verification" in str(exc)
+        else:
+            raise AssertionError("resumed cleanup accepted a canonical child")
+        assert child_refs[1]["memory_id"] in records
+        assert root_id in records
+        child_one["metadata"]["canonical"] = False
+
+        module._delete_temporary_evidence_exact_and_verify = saved_delete
+        resumed_deleted = module.purge_temporary_evidence_pointers([resume_pointer])
+        assert resumed_deleted == [child_refs[1]["memory_id"], root_id]
+        assert records == {}
+    finally:
+        module._memory_api_json = saved_memory_api_json
+        module._memory_exact_result = saved_memory_exact_result
+        module._delete_temporary_evidence_exact_and_verify = saved_delete
+
     saved_memory_api_json = module._memory_api_json
     saved_memory_exact_result = module._memory_exact_result
     saved_memory_record_content = module._memory_record_content

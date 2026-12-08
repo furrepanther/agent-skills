@@ -2538,7 +2538,12 @@ def _verify_optional_temporary_metadata(
 
 
 def _read_chunk_manifest(
-    pointer: dict[str, Any], record: dict[str, Any], metadata: dict[str, Any]
+    pointer: dict[str, Any],
+    record: dict[str, Any],
+    metadata: dict[str, Any],
+    *,
+    allow_missing_children: bool = False,
+    present_children: list[str] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Verify every referenced child before returning exact reassembled text."""
     memory_id = str(pointer.get("memory_id") or "").strip()
@@ -2604,6 +2609,7 @@ def _read_chunk_manifest(
     )
 
     parts: list[str] = []
+    missing_children = False
     normalized_refs: list[dict[str, Any]] = []
     for expected_index, reference in enumerate(chunks):
         if not isinstance(reference, dict):
@@ -2624,7 +2630,16 @@ def _read_chunk_manifest(
             or not isinstance(expected_utf8_bytes, int)
         ):
             raise RuntimeError(f"temporary evidence manifest {memory_id} has invalid chunk {expected_index}")
-        child_record = _memory_exact_result(child_memory_id, lookup_query=child_entry_id)
+        if allow_missing_children:
+            child_record = _memory_exact_result_optional(child_memory_id)
+            if child_record is None:
+                missing_children = True
+                normalized_refs.append({"memory_id": child_memory_id, "entry_id": child_entry_id})
+                continue
+            if present_children is not None:
+                present_children.append(child_memory_id)
+        else:
+            child_record = _memory_exact_result(child_memory_id, lookup_query=child_entry_id)
         child_metadata = child_record.get("metadata")
         if not isinstance(child_metadata, dict):
             child_metadata = {}
@@ -2698,6 +2713,13 @@ def _read_chunk_manifest(
             raise RuntimeError(f"temporary evidence chunk {child_memory_id} content digest mismatch")
         parts.append(child_content)
         normalized_refs.append({"memory_id": child_memory_id, "entry_id": child_entry_id})
+    if missing_children:
+        if not allow_missing_children:
+            raise RuntimeError(f"temporary evidence manifest {memory_id} has missing chunks")
+        # Cleanup validates every surviving envelope and proves each absent
+        # exact ID before deleting anything. Reassembly is impossible after a
+        # prior interrupted purge removed part of the bundle.
+        return "", normalized_refs
     content = "".join(parts)
     if _text_sha256(content) != str(pointer.get("content_sha256") or ""):
         raise RuntimeError(f"temporary evidence manifest {memory_id} reassembly digest mismatch")
@@ -3062,6 +3084,55 @@ def _memory_write_identity(response: dict[str, Any]) -> tuple[str, str]:
     if not memory_id:
         raise RuntimeError("Memory Fabric write did not return memory_id")
     return memory_id, entry_id
+
+
+def _memory_exact_result_optional(memory_id: str) -> dict[str, Any] | None:
+    """Return one exact REST record or prove exact absence without fallback."""
+    response = _memory_api_json(
+        "/search",
+        {"query": memory_id, "limit": 10, "user_id": "global", "force_exact": True},
+    )
+    results = _validated_exact_results(
+        response, subject=f"Memory Fabric exact optional lookup for {memory_id}"
+    )
+    if response.get("error"):
+        raise RuntimeError(f"Memory Fabric exact optional lookup for {memory_id} returned an error")
+    for count_field in ("count", "total_available"):
+        count_value = response.get(count_field)
+        if count_value is not None and (
+            isinstance(count_value, bool)
+            or not isinstance(count_value, int)
+            or count_value != len(results)
+        ):
+            raise RuntimeError(
+                f"Memory Fabric exact optional lookup for {memory_id} returned inconsistent {count_field}"
+            )
+    matches: list[dict[str, Any]] = []
+    for item in results:
+        identity = _exact_projection_identity(
+            item,
+            requested_id=memory_id,
+            subject=f"Memory Fabric exact optional lookup for {memory_id}",
+        )
+        if identity is not None:
+            matches.append(item)
+    if len(matches) > 1:
+        raise RuntimeError(f"Memory Fabric exact optional lookup found ambiguous {memory_id}")
+    if matches:
+        normalized = dict(matches[0])
+        identity = _exact_projection_identity(
+            normalized,
+            requested_id=memory_id,
+            subject=f"Memory Fabric exact optional lookup for {memory_id}",
+        )
+        assert identity is not None
+        normalized["memory_id"], normalized["entry_id"] = identity
+        return normalized
+    if results:
+        raise RuntimeError(
+            f"Memory Fabric exact optional lookup for {memory_id} returned unrelated records"
+        )
+    return None
 
 
 def _memory_exact_result(memory_id: str, *, lookup_query: str = "") -> dict[str, Any]:
@@ -4231,6 +4302,7 @@ def _delete_temporary_evidence_exact_and_verify(
     entry_id: str,
     *,
     reason: str,
+    allow_already_absent: bool = False,
 ) -> None:
     """Delete one exact temporary record through the API and prove absence."""
     response = _memory_api_json(
@@ -4244,11 +4316,13 @@ def _delete_temporary_evidence_exact_and_verify(
         },
     )
     result = response.get("result") if isinstance(response.get("result"), dict) else response
-    if (
-        result.get("deleted") is not True
-        or result.get("found") is not True
-        or str(result.get("memory_id") or "").strip() != memory_id
-    ):
+    deleted_now = (
+        result.get("deleted") is True
+        and result.get("found") is True
+        and str(result.get("memory_id") or "").strip() == memory_id
+    )
+    already_absent = result.get("deleted") is False and result.get("found") is False
+    if not deleted_now and not (allow_already_absent and already_absent):
         raise RuntimeError(f"Memory Fabric API cleanup did not confirm deletion of {memory_id}")
     exact_response = _memory_api_json(
         "/search",
@@ -4285,12 +4359,21 @@ def purge_temporary_evidence_pointers(
         memory_id = str(pointer.get("memory_id") or "").strip()
         if not memory_id or pointer.get("record_kind") != "temporary_review_evidence":
             raise ValueError("bounded Memory Fabric cleanup requires an exact temporary evidence memory_id")
-        verify_temporary_evidence_pointer(pointer)
-        child_refs = (
-            _chunked_temporary_evidence_child_refs(pointer)
-            if pointer.get("storage_format")
-            else []
-        )
+        if pointer.get("storage_format"):
+            root_record, root_metadata, _ = _verified_temporary_evidence_pointer_record(pointer)
+            present_children: list[str] = []
+            _, child_refs = _read_chunk_manifest(
+                pointer,
+                root_record,
+                root_metadata,
+                allow_missing_children=True,
+                present_children=present_children,
+            )
+            present_ids = set(present_children)
+            child_refs = [ref for ref in child_refs if ref["memory_id"] in present_ids]
+        else:
+            verify_temporary_evidence_pointer(pointer)
+            child_refs = []
         for reference in [*child_refs, {"memory_id": memory_id, "entry_id": pointer.get("entry_id") or memory_id}]:
             candidate_memory_id = str(reference.get("memory_id") or "").strip()
             candidate_entry_id = str(reference.get("entry_id") or candidate_memory_id).strip()
@@ -4314,6 +4397,7 @@ def purge_temporary_evidence_pointers(
             memory_id,
             entry_id,
             reason="temporary review evidence no longer needed",
+            allow_already_absent=True,
         )
         deleted.append(memory_id)
     return deleted

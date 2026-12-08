@@ -61,6 +61,40 @@ def main() -> int:
     )
     assert coverage[0]["requirement_id"] == "R1"
     assert coverage[0]["covered_by_tests"] == ["T1"]
+
+    # Unknown path prefixes are encoded as x:<full-path>. The child checker
+    # must strip only that marker so indexed sample paths and their digests
+    # remain identical to the producer's full artifact paths.
+    exact_path = "skills/red-team-gate/runtime/primus-local-v1/bin/example.py"
+    compact_index = (
+        "complete_evidence_index=yes; mode=entry_list; entries=1; all_items_listed=yes; "
+        "prefix_table=m:mcp-agent-mail/|a:agent-mail-link/|s:SimpleMem/\n"
+        f"[1/1] path=x:{exact_path} entry_sha256_full={'a' * 64} entry_sha256_full_len=64"
+    )
+    assert module._source_paths_from_diff(compact_index) == [exact_path]
+    samples = [{"path": exact_path, "sample": "#!/usr/bin/env python3\n"}]
+    sample_wire = '0\t"#!/usr/bin/env python3\\n"'
+    delivery = {
+        "file_sample_coverage": "all_changed_files",
+        "file_sample_count": 1,
+        "file_sample_bytes_per_file": module.SOURCE_FILE_SAMPLE_MAX_BYTES,
+        "file_sample_total_bytes": len(samples[0]["sample"].encode("utf-8")),
+        "file_sample_coverage_sha256": module.hashlib.sha256(
+            module.json.dumps(samples, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest(),
+        "file_sample_bytes_sha256": module.hashlib.sha256(
+            module.json.dumps([samples[0]["sample"]], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest(),
+        "file_sample_paths_sha256": module.hashlib.sha256(
+            module.json.dumps([exact_path], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest(),
+        "file_sample_order": "DIFF_OR_FILES.complete_index_order",
+    }
+    assert module._source_file_sample_delivery_defects({
+        "DIFF_OR_FILES": compact_index,
+        "SOURCE_FILE_SAMPLES": sample_wire,
+        "SOURCE_DELIVERY": delivery,
+    }) == []
     print("checker-packet-contract: pass")
     return 0
 

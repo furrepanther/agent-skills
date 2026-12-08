@@ -234,7 +234,11 @@ def _source_paths_from_diff(value: Any) -> list[str]:
         path = path.strip()
         if ":" in path:
             token, remainder = path.split(":", 1)
-            path = prefixes.get(token, token + ":") + remainder
+            # ``x:`` marks a path outside the abbreviated prefix table; its
+            # remainder is already the exact path. Keep it consistent with
+            # the parent wrapper or indexed source samples bind to ``x:path``
+            # instead of ``path`` and fail their byte/path coverage receipts.
+            path = remainder if token == "x" else prefixes.get(token, token + ":") + remainder
         if path:
             paths.append(path)
     return paths
