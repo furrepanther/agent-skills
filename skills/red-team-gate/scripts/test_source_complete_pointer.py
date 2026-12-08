@@ -543,6 +543,19 @@ def main() -> int:
     grumpy = module.build_grumpy_packet(result, [], 1_800, 500, 120)
     assert "SOURCE_ARTIFACTS" not in grumpy
 
+    original_runtime_root = module.RUNTIME_ROOT
+    try:
+        module.RUNTIME_ROOT = Path("/tmp/red-team-runtime-root-test")
+        assert module.resolve_runtime_path(
+            "{{RUNTIME_ROOT}}/prompts/adversarial.md",
+            default="/unused/default.md",
+        ) == Path("/tmp/red-team-runtime-root-test/prompts/adversarial.md")
+        assert module.resolve_runtime_path(
+            "/absolute/prompt.md", default="/unused/default.md"
+        ) == Path("/absolute/prompt.md")
+    finally:
+        module.RUNTIME_ROOT = original_runtime_root
+
     # A lane-budget/preflight exception after pointer creation must preserve
     # the original failure while deleting and verifying its temporary record.
     pointer = {

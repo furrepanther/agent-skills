@@ -100,6 +100,12 @@ SOURCE_REVIEW_PAGE_SCHEMA = "source_review_page_v1"
 # delivery. Keep the sample bounded, but large enough to carry real context;
 # complete bytes remain in the verified temporary pointer.
 SOURCE_FILE_SAMPLE_MAX_BYTES = 32
+
+
+def resolve_runtime_path(value: Any, *, default: str | Path) -> Path:
+    """Expand the documented runtime-root token in reviewer configuration paths."""
+    candidate = str(value or default)
+    return Path(candidate.replace("{{RUNTIME_ROOT}}", str(RUNTIME_ROOT)))
 def resolve_memory_api_url() -> str:
     """Resolve the canonical local Mem0 API without accepting endpoint drift."""
     configured = (
@@ -6335,7 +6341,10 @@ def _main_impl() -> int:
         ),
     )
 
-    base_prompt = Path(str(config.get("base_prompt") or "/usr/production/next-tasks/adversarial_code_checker_prompt_v2_draft.md"))
+    base_prompt = resolve_runtime_path(
+        config.get("base_prompt"),
+        default="/usr/production/next-tasks/adversarial_code_checker_prompt_v2_draft.md",
+    )
     auto_selected_lanes = [] if args.disable_auto_superpowers else auto_select_review_lanes(config, original, args.sdlc_lanes)
     requested_lane_text = args.sdlc_lanes
     if auto_selected_lanes:
