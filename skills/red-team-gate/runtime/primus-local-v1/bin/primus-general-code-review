@@ -1362,6 +1362,37 @@ def validate_source_review_page_sequence(pages: list[dict[str, Any]]) -> list[di
     return coverage
 
 
+def source_page_coverage_record(
+    expected_pages: list[dict[str, Any]],
+    covered_pages: list[dict[str, Any]],
+    *,
+    all_packets_completed: bool,
+) -> dict[str, Any]:
+    """Report page coverage honestly, including missing or duplicate pages."""
+    def page_indices(pages: list[dict[str, Any]]) -> list[int] | None:
+        indices: list[int] = []
+        for page in pages:
+            if not isinstance(page, dict) or type(page.get("page_index")) is not int:
+                return None
+            indices.append(page["page_index"])
+        return indices
+
+    expected = page_indices(expected_pages)
+    covered = page_indices(covered_pages)
+    complete = (
+        expected is not None
+        and covered is not None
+        and expected == covered
+        and all_packets_completed
+    )
+    return {
+        "expected_page_count": len(expected) if expected is not None else 0,
+        "covered_page_indices": covered if covered is not None else [],
+        "complete": complete,
+        "status": "complete" if complete else "incomplete",
+    }
+
+
 def _source_file_samples_from_artifacts(
     artifacts: list[dict[str, Any]],
     *,
@@ -7006,23 +7037,11 @@ def main() -> int:
                     "parse_error": chunk_parse_error,
                 })
 
-            inline_doc_source_coverage = {
-                "expected_page_count": len(source_pages),
-                "covered_page_indices": [
-                    int(page["page_index"])
-                    for page in inline_doc_source_pages
-                    if isinstance(page, dict)
-                ],
-                "complete": (
-                    [
-                        int(page["page_index"])
-                        for page in inline_doc_source_pages
-                        if isinstance(page, dict)
-                    ] == list(range(len(source_pages)))
-                    and len(inline_doc_chunk_results) == len(inline_doc_packets)
-                ),
-                "status": "complete",
-            }
+            inline_doc_source_coverage = source_page_coverage_record(
+                source_pages,
+                inline_doc_source_pages,
+                all_packets_completed=len(inline_doc_chunk_results) == len(inline_doc_packets),
+            )
             write_json(inline_doc_output, {
                 "summary": " | ".join(inline_doc_summaries) or "inline documentation pass completed",
                 "suggested_comments": inline_doc_suggested_comments,

@@ -140,6 +140,19 @@ def main() -> int:
     )
     module._assert_temporary_evidence_store_content_fits(envelope)
 
+    at_manifest_cap = module._split_temporary_evidence_content(
+        "z" * (module.TEMP_EVIDENCE_CHUNK_PAYLOAD_MAX_CHARS * module.MAX_TEMP_EVIDENCE_CHUNKS)
+    )
+    assert len(at_manifest_cap) == module.MAX_TEMP_EVIDENCE_CHUNKS
+    try:
+        module._split_temporary_evidence_content(
+            "z" * (module.TEMP_EVIDENCE_CHUNK_PAYLOAD_MAX_CHARS * (module.MAX_TEMP_EVIDENCE_CHUNKS + 1))
+        )
+    except ValueError as exc:
+        assert f"{module.MAX_TEMP_EVIDENCE_CHUNKS + 1} chunks > {module.MAX_TEMP_EVIDENCE_CHUNKS}" in str(exc)
+    else:
+        raise AssertionError("temporary evidence accepted a packet beyond its bounded manifest")
+
     content = "source-bytes\n" + ("x" * 20_000)
     digest = module._source_content_sha256(content, "repo/example.py")
     artifact = {
