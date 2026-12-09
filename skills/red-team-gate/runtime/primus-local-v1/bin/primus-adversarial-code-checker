@@ -465,6 +465,7 @@ def build_checker_payload(
     temperature: float,
     max_tokens: int,
     schema: dict[str, Any],
+    normalized_receipt: bool = False,
 ) -> dict[str, Any]:
     """Build the local llama.cpp request with its supported JSON-schema shape."""
     payload = {
@@ -474,7 +475,7 @@ def build_checker_payload(
         "max_tokens": max_tokens,
         # The shared Primus router enforces the schema on its structured-output
         # surface. Plain JSON object mode accepts arbitrary keys.
-        "response_format": {
+        "response_format": {"type": "json_object"} if normalized_receipt else {
             "type": "json_schema",
             "json_schema": {"name": "review_result", "strict": True, "schema": schema},
         },
@@ -2321,6 +2322,9 @@ def main() -> int:
         temperature=args.temperature,
         max_tokens=args.max_tokens,
         schema=response_schema,
+        # The final receipt includes hashes of the response itself. Only the
+        # wrapper can populate and validate it after inference completes.
+        normalized_receipt=not args.response_schema_file and uses_default_schema(args.schema_file),
     )
     url = args.router_base_url.rstrip("/") + "/chat/completions"
     started = time.time()

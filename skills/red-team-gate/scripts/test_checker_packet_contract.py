@@ -33,6 +33,12 @@ def main() -> int:
         "json_schema": {"name": "review_result", "strict": True, "schema": schema},
     }
 
+    receipt_request = module.build_checker_payload(
+        model="local-inference-11888", messages=[], temperature=0,
+        max_tokens=512, schema=schema, normalized_receipt=True,
+    )
+    assert receipt_request["response_format"] == {"type": "json_object"}
+
     packet = {
         "ACCEPTANCE_CRITERIA": [
             {"criterion_id": "AC-001", "text": "source bytes are verified"},
