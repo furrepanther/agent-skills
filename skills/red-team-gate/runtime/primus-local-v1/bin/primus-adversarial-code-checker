@@ -2309,6 +2309,12 @@ def main() -> int:
     schema = load_json(args.schema_file)
     response_schema = load_json(args.response_schema_file) if args.response_schema_file else schema
 
+    # Some local router workers validate structured output after generation.
+    # Show the model the same shape the router and local validator enforce.
+    if args.response_schema_file:
+        prompt += "\nModel response schema:\n" + json.dumps(
+            response_schema, ensure_ascii=True, separators=(",", ":")
+        )
     user_content = build_user_content(packet, packet_id, packet_hash)
     if len(user_content) > args.max_review_chars:
         raise SystemExit(f"review content too large: {len(user_content)} chars > {args.max_review_chars}; chunk before checking")

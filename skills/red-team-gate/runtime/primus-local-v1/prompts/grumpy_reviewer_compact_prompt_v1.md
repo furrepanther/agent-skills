@@ -39,5 +39,6 @@ test_evidence, gap, and no_block_justification. Limit each evidence field to 130
 characters. The compact response has exactly four top-level keys: findings,
 merge_decision, acceptance_coverage, and adversarial_checks_performed.
 merge_decision contains decision, reason (at most 180 characters), and confidence.
+Use a short sentence per evidence field. Aim for under 90 characters per sentence so detailed findings fit their field limits.
 At most two findings. Keep strings short and evidence-based. A finding must include a concrete location, observed evidence, failure scenario, and required fix.
 ```
