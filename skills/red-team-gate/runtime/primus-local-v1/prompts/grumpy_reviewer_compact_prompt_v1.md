@@ -32,10 +32,12 @@ contain every one of these exact keys: `requirements_coverage`,
 `why_no_block_is_justified`. For each key, state the check performed or the
 specific evidence limitation; never omit a key or write `not reported by model`.
 Return exactly one minified JSON object matching the supplied compact response schema. No markdown, commentary, extra keys, or second object.
-For `acceptance_coverage`, use the schema's canonical reviewer IDs (`R1`, `R2`,
-and so on) in the same order as the packet's `AC-001`, `AC-002`, and later
-criteria; do not invent or reorder requirements. `covered_by_tests` must copy
-the normalized packet test IDs (`T1`, `T2`, and later), never `T001` or a new
-ID. Include `test_assertions_extracted` by copying those same packet rows.
+Copy the packet criterion IDs AC-001, AC-002, etc. into requirement_id and
+the packet test IDs T1, T2, etc. into covered_by_tests. Each acceptance_coverage
+row has exactly requirement_id, covered_by_tests, coverage, implementation_evidence,
+test_evidence, gap, and no_block_justification. Limit each evidence field to 130
+characters. The compact response has exactly four top-level keys: findings,
+merge_decision, acceptance_coverage, and adversarial_checks_performed.
+merge_decision contains decision, reason (at most 180 characters), and confidence.
 At most two findings. Keep strings short and evidence-based. A finding must include a concrete location, observed evidence, failure scenario, and required fix.
 ```
