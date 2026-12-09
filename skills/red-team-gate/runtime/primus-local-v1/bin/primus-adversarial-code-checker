@@ -472,10 +472,12 @@ def build_checker_payload(
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
-        # This llama.cpp build accepts the schema under json_object.  The
-        # json_schema response type is accepted by some OpenAI-compatible
-        # servers but is ignored by this worker's chat endpoint.
-        "response_format": {"type": "json_object", "schema": schema},
+        # The shared Primus router enforces the schema on its structured-output
+        # surface. Plain JSON object mode accepts arbitrary keys.
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "review_result", "strict": True, "schema": schema},
+        },
         "chat_template_kwargs": {"enable_thinking": False},
     }
     if max_tokens > 4096:

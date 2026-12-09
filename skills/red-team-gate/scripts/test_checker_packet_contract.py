@@ -23,6 +23,16 @@ spec.loader.exec_module(module)
 
 
 def main() -> int:
+    schema = {"type": "object", "additionalProperties": False}
+    payload = module.build_checker_payload(
+        model="local-inference-11888", messages=[], temperature=0,
+        max_tokens=512, schema=schema,
+    )
+    assert payload["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {"name": "review_result", "strict": True, "schema": schema},
+    }
+
     packet = {
         "ACCEPTANCE_CRITERIA": [
             {"criterion_id": "AC-001", "text": "source bytes are verified"},
