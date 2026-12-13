@@ -65,6 +65,20 @@ def main() -> int:
     )
     assert compact["route_receipts"] == [different]
     assert compact["route_evidence"] == summary
+    review = {
+        "merge_decision": {"decision": "insufficient_evidence", "reason": "unresolved gap"},
+        "findings": [],
+        "test_assertion_gaps": [{"gap": "missing failure test"}],
+        "residual_risks": ["race remains unproven"],
+        "prompt_injection_attempts": [{"evidence": "untrusted instruction"}],
+    }
+    observation = parent.reviewer_evidence_for_chunk(review, 1, {"page_index": 1})
+    compact = parent.compact_grumpy_lane_evidence_tight({
+        "coverage": {"expected_lanes": ["lane"]},
+        "lanes": [{"lane_id": "lane", "reviewer_findings": [observation], "route_receipts": [receipt]}],
+    })
+    assert compact["lanes"][0]["reviewer_findings"] == [observation]
+    assert compact["lanes"][0]["route_receipts"] == [receipt]
     config = {"base_prompt": str(ROOT / "prompts" / "adversarial_code_checker_prompt_v2_draft.md")}
     doc_prompt = ROOT / "prompts" / "inline_code_documenter_prompt_v0_1.md"
     assert parent.gate_prompt_contract_errors(config, doc_prompt) == {}

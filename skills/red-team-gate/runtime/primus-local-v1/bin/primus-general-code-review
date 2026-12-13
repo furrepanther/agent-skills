@@ -4620,7 +4620,16 @@ def compact_single_lane_packet(
             packet.get("DIFF_OR_FILES", ""), max_review_chars
         )
         if checker_user_content_chars(compacted) <= max_review_chars:
-            return compacted
+            try:
+                if source_page is None:
+                    require_inline_source_visible(
+                        original.get("DIFF_OR_FILES", ""), compacted["DIFF_OR_FILES"],
+                        allow_path_only=source_artifacts_cover_diff(compacted, original.get("DIFF_OR_FILES", "")),
+                    )
+            except ValueError:
+                pass  # Try a larger representation; an index alone is not source.
+            else:
+                return compacted
 
     field_profiles = (
         {"TASK": 700, "ACCEPTANCE_CRITERIA": 850, "TESTS": 500, "KNOWN_CONSTRAINTS": 650, "OUT_OF_SCOPE": 350},
@@ -4710,6 +4719,11 @@ def compact_single_lane_packet(
                 trial["DIFF_OR_FILES"] = compact_complete_evidence_packet(
                     original.get("DIFF_OR_FILES", ""), evidence_budget, pointer
                 )
+                if source_page is None:
+                    require_inline_source_visible(
+                        original.get("DIFF_OR_FILES", ""), trial["DIFF_OR_FILES"],
+                        allow_path_only=source_artifacts_cover_diff(trial, original.get("DIFF_OR_FILES", "")),
+                    )
             except ValueError:
                 # The complete index has an indivisible fixed-row floor. A
                 # candidate below that floor is simply too small; search
@@ -5395,6 +5409,15 @@ def merge_chunk_findings(chunk_index: int, findings_summary: list[str]) -> list[
     return [prefix + line[2:] if line.startswith("- ") else prefix + line for line in findings_summary]
 
 
+def reviewer_evidence_for_chunk(result: dict[str, Any], chunk_index: int, page_identity: dict[str, Any]) -> dict[str, Any]:
+    """Preserve unresolved risks and test gaps alongside explicit findings."""
+    evidence: dict[str, Any] = {"chunk_index": chunk_index, "source_page": deep_copy_json(page_identity)}
+    for key in ("merge_decision", "findings", "test_assertion_gaps", "residual_risks", "prompt_injection_attempts"):
+        if key in result:
+            evidence[key] = deep_copy_json(result[key])
+    return evidence
+
+
 def lane_coverage(lane_results: list[dict[str, Any]]) -> dict[str, Any]:
     expected = [str(row.get("lane_id") or "") for row in lane_results]
     completed = [str(row.get("lane_id") or "") for row in lane_results if row.get("status") == "ok"]
@@ -5480,6 +5503,40 @@ def compact_lane_result_for_grumpy(lane: dict[str, Any], include_stderr_preview:
     return compact
 
 
+def source_artifacts_cover_diff(packet: dict[str, Any], original: Any) -> bool:
+    """Require exact path coverage when source is carried separately from a path list."""
+    artifacts = packet.get("SOURCE_ARTIFACTS")
+    paths = _source_paths_from_diff(original)
+    return bool(
+        paths
+        and isinstance(artifacts, list)
+        and all(isinstance(item, dict) for item in artifacts)
+        and [str(item.get("path") or "").strip() for item in artifacts] == paths
+    )
+
+
+def require_inline_source_visible(original: Any, visible: Any, *, allow_path_only: bool = False) -> None:
+    """Reject a Grumpy handoff that reduced delivered source to an index."""
+    if not isinstance(visible, str):
+        raise ValueError("Grumpy source preflight failed: source is not visible text")
+    _mode, entries = diff_entries(original)
+    if entries:
+        for entry in entries:
+            key = next((name for name in ("content", "diff", "patch")
+                        if isinstance(entry.get(name), str) and entry[name]), None)
+            if key is None or entry[key] not in visible:
+                raise ValueError(
+                    f"Grumpy source preflight failed: complete inline source missing for {entry_path(entry)}"
+                )
+    elif isinstance(original, list) and original and not allow_path_only:
+        raise ValueError("Grumpy source preflight failed: path-only evidence is not source")
+    elif isinstance(original, str) and original:
+        if original.lstrip().startswith(("complete_evidence_index=yes;", "complete_path_index=yes;")) and not allow_path_only:
+            raise ValueError("Grumpy source preflight failed: a precompacted index is not verified source")
+        if original not in visible:
+            raise ValueError("Grumpy source preflight failed: complete inline source was compacted")
+
+
 def build_grumpy_packet(
     original: dict[str, Any],
     lane_results: list[dict[str, Any]],
@@ -5537,6 +5594,17 @@ def build_grumpy_packet(
         memory_pointer = provenance.get("temporary_evidence_pointer") if isinstance(provenance, dict) else None
         packet["DIFF_OR_FILES"] = compact_complete_evidence_packet(
             original["DIFF_OR_FILES"], max_diff_chars, memory_pointer
+        )
+        require_inline_source_visible(
+            original["DIFF_OR_FILES"], packet["DIFF_OR_FILES"],
+            allow_path_only=bool(
+                source_artifacts_cover_diff(packet, original["DIFF_OR_FILES"])
+                or (
+                    packet.get("SOURCE_PAGES")
+                    and isinstance(packet.get("SOURCE_DELIVERY"), dict)
+                    and packet["SOURCE_DELIVERY"].get("reviewer_receipt") is True
+                )
+            ),
         )
     if "TESTS" in original:
         packet["TESTS"] = compact_packet_section_for_key("TESTS", original["TESTS"], max_tests_chars)
@@ -5637,17 +5705,7 @@ def compact_grumpy_lane_evidence(evidence: Any) -> dict[str, Any]:
     if not isinstance(evidence, dict):
         return {"instruction": "No SDLC lane evidence supplied."}
     coverage = evidence.get("coverage")
-    compact_coverage = {}
-    if isinstance(coverage, dict):
-        for key in (
-            "expected_lanes",
-            "completed_lanes",
-            "failed_lanes",
-            "parse_failed_lanes",
-            "retried_or_truncated_lanes",
-        ):
-            if key in coverage:
-                compact_coverage[key] = deep_copy_json(coverage[key])
+    compact_coverage = deep_copy_json(coverage) if isinstance(coverage, dict) else {}
     compact_lanes = []
     raw_lanes = evidence.get("lanes")
     if isinstance(raw_lanes, list):
@@ -5677,13 +5735,7 @@ def compact_grumpy_lane_evidence(evidence: Any) -> dict[str, Any]:
                 compact_lane["source_page_coverage"] = deep_copy_json(source_page_coverage)
             repair = lane.get("repair")
             if isinstance(repair, dict):
-                compact_lane["repair"] = {
-                    "attempts": int(repair.get("attempts") or 0),
-                    "final_status": str(repair.get("final_status") or ""),
-                }
-                blocker = str(repair.get("blocker") or "").strip()
-                if blocker:
-                    compact_lane["repair"]["blocker"] = compact_text(blocker, 120)
+                compact_lane["repair"] = deep_copy_json(repair)
             findings = lane.get("findings_summary")
             if isinstance(findings, list) and findings:
                 compact_lane["findings_summary"] = deep_copy_json(findings)
@@ -5729,17 +5781,8 @@ def compact_grumpy_lane_evidence_tight(evidence: Any) -> dict[str, Any]:
         if parse_error:
             tight["parse_error"] = parse_error
         repair = lane.get("repair")
-        if isinstance(repair, dict) and (
-            int(repair.get("attempts") or 0) > 0
-            or str(repair.get("final_status") or "") not in {"", "not_needed"}
-        ):
-            tight["repair"] = {
-                "attempts": int(repair.get("attempts") or 0),
-                "final_status": str(repair.get("final_status") or ""),
-            }
-            blocker = str(repair.get("blocker") or "").strip()
-            if blocker:
-                tight["repair"]["blocker"] = blocker
+        if isinstance(repair, dict):
+            tight["repair"] = deep_copy_json(repair)
         tight_lanes.append(tight)
     compact["lanes"] = tight_lanes
     compact["lane_ledger_compaction"] = (
@@ -5777,167 +5820,23 @@ def fit_grumpy_packet_to_budget(packet: dict[str, Any], max_review_chars: int) -
     if checker_user_content_chars(packet) <= max_review_chars:
         return refresh_packet_attestation(packet)
 
-    candidate = deep_copy_json(packet)
-    diff_floor = 0
-    diff_value = candidate.get("DIFF_OR_FILES")
-    if isinstance(diff_value, str) and diff_value.lstrip().startswith("complete_evidence_index=yes;"):
-        diff_floor = complete_evidence_index_fixed_floor(diff_value.lstrip())
-    # Preserve TASK, ACCEPTANCE_CRITERIA, and KNOWN_CONSTRAINTS verbatim. They
-    # define what the caller asked for and what the reviewer must enforce;
-    # silently truncating them creates false review confidence. Compact only
-    # evidence and metadata first.
-    for key, limit in (
-        ("DIFF_OR_FILES", 1800),
-        ("TESTS", 500),
-        # The authoritative builder may already have compacted EVIDENCE, but
-        # the Grumpy handoff adds lane and route receipts afterward. Reapply a
-        # typed ledger floor here so those receipts cannot push the serialized
-        # child packet a few bytes over its hard ceiling.
-        ("EVIDENCE", 1200),
-        ("OUT_OF_SCOPE", 250),
-        ("PROVENANCE", 850),
-    ):
-        if key in candidate:
-            original_value = candidate[key]
-            if key == "DIFF_OR_FILES":
-                limit = max(limit, diff_floor)
-            try:
-                candidate[key] = compact_packet_section_for_key(key, original_value, limit)
-            except ValueError:
-                # A complete index has an indivisible fixed-row floor. Leave
-                # it intact for the bounded search below instead of turning a
-                # transport-capacity miss into a wrapper crash.
-                if key != "DIFF_OR_FILES":
-                    raise
-                candidate[key] = original_value
-            _record_evidence_compaction(
-                candidate,
-                section=key,
-                original_value=packet.get(key, original_value),
-                compacted_value=candidate[key],
-                packet_limit=max_review_chars,
-            )
-    if isinstance(candidate.get("SDLC_REVIEW_EVIDENCE"), dict):
-        candidate["SDLC_REVIEW_EVIDENCE"] = compact_grumpy_lane_evidence(
-            candidate["SDLC_REVIEW_EVIDENCE"]
-        )
-    if checker_user_content_chars(candidate) <= max_review_chars:
-        return refresh_packet_attestation(candidate)
-    if isinstance(candidate.get("SDLC_REVIEW_EVIDENCE"), dict):
-        candidate["SDLC_REVIEW_EVIDENCE"] = compact_grumpy_lane_evidence_tight(
-            candidate["SDLC_REVIEW_EVIDENCE"]
-        )
-        if checker_user_content_chars(candidate) <= max_review_chars:
+    # Compact lane bookkeeping first, retaining all reviewer findings and route
+    # receipts. Never reduce DIFF_OR_FILES to an index: Grumpy cannot review
+    # source bytes that are absent from its own request.
+    last_size = checker_user_content_chars(packet)
+    for compact in (compact_grumpy_lane_evidence, compact_grumpy_lane_evidence_tight):
+        candidate = deep_copy_json(packet)
+        if isinstance(candidate.get("SDLC_REVIEW_EVIDENCE"), dict):
+            candidate["SDLC_REVIEW_EVIDENCE"] = compact(candidate["SDLC_REVIEW_EVIDENCE"])
+        if candidate.get("DIFF_OR_FILES") != packet.get("DIFF_OR_FILES"):
+            raise ValueError("Grumpy review packet preflight failed: complete source was changed")
+        last_size = checker_user_content_chars(candidate)
+        if last_size <= max_review_chars:
             return refresh_packet_attestation(candidate)
-
-    # Lane outcomes are already summarized in KNOWN_CONSTRAINTS. Keep the
-    # complete caller constraints intact while shrinking optional evidence.
-    diff = candidate.get("DIFF_OR_FILES")
-    tests = candidate.get("TESTS")
-    # Search from the largest permitted diff budget downward so the first
-    # fitting candidate preserves the maximum evidence that can fit.
-    diff_floor = max(
-        1800,
-        complete_evidence_index_fixed_floor(diff) if isinstance(diff, str) and diff.lstrip().startswith("complete_evidence_index=yes;") else 0,
-    )
-    for diff_limit in range(diff_floor, 0, -1):
-        for tests_limit in (500, 350, 250, 180, 120):
-            trial = deep_copy_json(candidate)
-            try:
-                trial["DIFF_OR_FILES"] = compact_packet_section_for_key("DIFF_OR_FILES", diff, diff_limit)
-            except ValueError:
-                # A complete index has an indivisible fixed-row floor. Reject
-                # only this candidate and keep searching for a fitting budget;
-                # never turn an expected capacity miss into a partial index.
-                continue
-            _record_evidence_compaction(
-                trial,
-                section="DIFF_OR_FILES",
-                original_value=packet.get("DIFF_OR_FILES", diff),
-                compacted_value=trial["DIFF_OR_FILES"],
-                packet_limit=max_review_chars,
-            )
-            trial["TESTS"] = compact_packet_section_for_key("TESTS", tests, tests_limit)
-            _record_evidence_compaction(
-                trial,
-                section="TESTS",
-                original_value=packet.get("TESTS", tests),
-                compacted_value=trial["TESTS"],
-                packet_limit=max_review_chars,
-            )
-            if checker_user_content_chars(trial) <= max_review_chars:
-                return refresh_packet_attestation(trial)
-
-    if isinstance(candidate.get("SDLC_REVIEW_EVIDENCE"), dict) and checker_user_content_chars(candidate) <= max_review_chars:
-        return refresh_packet_attestation(candidate)
-
-    # The fixed checker envelope is substantial. If lane evidence still leaves
-    # too little room, compact every optional section together before failing.
-    # The required sections remain complete in the final fallback attempts.
-    fallback_limits = [
-        {
-            "DIFF_OR_FILES": 700,
-            "TESTS": 180,
-            "OUT_OF_SCOPE": 120,
-            "PROVENANCE": 850,
-        },
-        {
-            "DIFF_OR_FILES": 500,
-            "TESTS": 120,
-            "OUT_OF_SCOPE": 80,
-            "PROVENANCE": 850,
-        },
-    ]
-    pointer = candidate.get("PROVENANCE", {}).get("temporary_evidence_pointer") if isinstance(candidate.get("PROVENANCE"), dict) else None
-    if isinstance(pointer, dict) and pointer.get("verified") is True and pointer.get("memory_id"):
-        # The exact packet remains recoverable through the verified temporary
-        # evidence pointer. Preserve that no-loss path while allowing the
-        # child handoff to carry a bounded constraints preview when the
-        # complete index's fixed rows consume the remaining lane budget.
-        for constraints_budget in (140, 120, 100, 80):
-            fallback_limits.append({
-                "DIFF_OR_FILES": 850,
-                "TESTS": 120,
-                "OUT_OF_SCOPE": 80,
-                "PROVENANCE": 850,
-                "KNOWN_CONSTRAINTS": constraints_budget,
-            })
-    for limits in fallback_limits:
-        trial = deep_copy_json(candidate)
-        try:
-            original_sections = {
-                key: trial.get(key)
-                for key in limits
-                if key in trial
-            }
-            for key, limit in limits.items():
-                if key in trial:
-                    trial[key] = compact_packet_section_for_key(key, trial[key], limit)
-        except ValueError:
-            # The complete index has an indivisible fixed-row floor. A
-            # fallback budget below that floor is a rejected candidate, not a
-            # wrapper failure; continue to the next complete representation.
-            continue
-        for key, original_value in original_sections.items():
-            _record_evidence_compaction(
-                trial,
-                section=key,
-                original_value=packet.get(key, original_value),
-                compacted_value=trial[key],
-                packet_limit=max_review_chars,
-            )
-        if checker_user_content_chars(trial) <= max_review_chars:
-            return refresh_packet_attestation(trial)
-
-    source_note = (
-        "; complete SOURCE_ARTIFACTS bytes cannot fit without loss"
-        if candidate.get("SOURCE_ARTIFACTS") not in (None, "", [], {})
-        else ""
-    )
     raise ValueError(
         "Grumpy review packet preflight failed: "
-        f"{checker_user_content_chars(candidate)} chars > {max_review_chars}"
-        f"{source_note}; reduce review evidence before dispatch"
+        f"{last_size} chars > {max_review_chars}; complete source and lane evidence "
+        "cannot fit without loss"
     )
 
 
@@ -7070,12 +6969,8 @@ def main() -> int:
                         chunk_summaries.append(
                             f"- High @ local route evidence: {route_error} | fix: obtain and validate the per-call router receipt"
                         )
-                if findings:
-                    reviewer_findings.append({
-                        "chunk_index": chunk_index,
-                        "source_page": page_identity,
-                        "findings": deep_copy_json(findings),
-                    })
+                if isinstance(result, dict):
+                    reviewer_findings.append(reviewer_evidence_for_chunk(result, chunk_index, page_identity))
                 chunk_results_for_evidence.append({
                     "chunk_index": chunk_index,
                     "source_page": page_identity,

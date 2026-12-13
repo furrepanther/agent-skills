@@ -519,8 +519,13 @@ def main() -> int:
 
     snapshot = module.snapshot_authoritative_grumpy_packet(result)
     assert "SOURCE_ARTIFACTS" not in snapshot
-    grumpy = module.build_grumpy_packet(result, [], 1_800, 500, 120)
-    assert "SOURCE_ARTIFACTS" not in grumpy
+    # A stored pointer without a delivered source page is not Grumpy evidence.
+    try:
+        module.build_grumpy_packet(result, [], 1_800, 500, 120)
+    except ValueError as exc:
+        assert "path-only evidence is not source" in str(exc)
+    else:
+        raise AssertionError("Grumpy accepted a pointer without source bytes")
     print("source-complete-pointer: pass")
     return 0
 

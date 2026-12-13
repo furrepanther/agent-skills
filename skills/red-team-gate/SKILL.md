@@ -150,6 +150,11 @@ the owning policy and in dated observations only.
   substitute. Until the full Grumpy page-review path exists, the runtime
   rejects pointer-backed full-gate packets before creating evidence records;
   source that fits a validated inline tier remains reviewable inline.
+- Inline SDLC and Grumpy handoffs must retain each complete supplied source
+  body. A path list, digest index, or shortened excerpt is not source delivery.
+  If the source plus prior findings and route receipts cannot fit together,
+  fail the preflight; do not compact away source or silently drop reviewer
+  findings, unresolved test gaps, residual risks, or route receipts.
 - The review wrapper consumes the typed top-level fields `TASK`,
   `ACCEPTANCE_CRITERIA`, `DIFF_OR_FILES`, `TESTS`, `EVIDENCE`,
   `KNOWN_CONSTRAINTS`, `OUT_OF_SCOPE`, and `PROVENANCE`. Friendly aliases such as
