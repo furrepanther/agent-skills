@@ -78,6 +78,19 @@ def test_application_packet_finding_is_not_a_review_packet_defect():
     assert MODULE.targeted_repair_reason(result, "", _packet(), 0) == ""
 
 
+@pytest.mark.parametrize("location", ["packet.py", "packet.py:128", "review_packet.py", "SOURCE_PAGES.py"])
+def test_application_file_with_packet_name_cannot_trigger_transport_retry(location):
+    result = {
+        "merge_decision": {"decision": "insufficient_evidence", "reason": "source bytes are missing"},
+        "findings": [{
+            "location": location,
+            "observed_evidence": "source bytes are missing from the encoded message",
+            "required_fix": "preserve source bytes in the application message",
+        }],
+    }
+    assert MODULE.targeted_repair_reason(result, "", _packet(), 0) == ""
+
+
 def test_finding_targeting_review_packet_can_report_missing_source():
     result = {
         "merge_decision": {"decision": "insufficient_evidence", "reason": "source unavailable"},
@@ -105,6 +118,21 @@ def test_incomplete_packet_does_not_erase_an_independent_finding():
         "findings": [{"location": "scheduler.py", "observed_evidence": "The worker can be orphaned."}],
     }
     assert MODULE.targeted_repair_reason(result, "", packet, 0) == ""
+
+
+def test_incomplete_packet_with_finding_gap_and_risk_never_retries():
+    packet = _packet()
+    packet["TESTS"] = []
+    result = {
+        "merge_decision": {"decision": "insufficient_evidence", "reason": "The review packet is empty."},
+        "findings": [{"location": "scheduler.py", "observed_evidence": "The worker can be orphaned."}],
+        "test_assertion_gaps": [{"requirement_id": "R1", "gap": "Recovery is untested."}],
+        "residual_risks": ["A worker may remain orphaned."],
+    }
+    assert MODULE.targeted_repair_reason(result, "", packet, 0) == ""
+    assert result["findings"][0]["location"] == "scheduler.py"
+    assert result["test_assertion_gaps"][0]["gap"] == "Recovery is untested."
+    assert result["residual_risks"] == ["A worker may remain orphaned."]
 
 
 def test_pointer_wording_in_code_finding_is_not_a_transport_finding():

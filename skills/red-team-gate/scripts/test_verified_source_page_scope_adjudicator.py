@@ -236,6 +236,38 @@ def test_page_scope_adjudication_keeps_independent_code_finding_blocking():
     assert result["merge_decision"]["decision"] == "block"
 
 
+def test_code_finding_with_transport_words_is_not_cleared_by_page_receipt():
+    result = {
+        "merge_decision": {"decision": "block", "reason": "application data loss"},
+        "findings": [{
+            "id": "application-data-loss",
+            "blocking": True,
+            "location": "packet.py",
+            "observed_evidence": "source bytes are missing from the encoded message",
+            "required_fix": "preserve source bytes in the application message",
+        }],
+    }
+    assert MODULE.resolve_verified_pointer_transport_block(result, _verified_page_packet()) is False
+    assert result["findings"][0]["blocking"] is True
+    assert result["merge_decision"]["decision"] == "block"
+
+
+def test_review_packet_filename_is_not_a_page_visibility_location():
+    result = {
+        "merge_decision": {"decision": "block", "reason": "application drops pages"},
+        "findings": [{
+            "id": "application-page-loss",
+            "blocking": True,
+            "location": "review_packet.py",
+            "observed_evidence": "pages 2-11 are missing from the application output",
+            "required_fix": "provide the missing pages in the application output",
+        }],
+    }
+    assert MODULE.resolve_verified_pointer_transport_block(result, _verified_page_packet()) is False
+    assert result["findings"][0]["blocking"] is True
+    assert result["merge_decision"]["decision"] == "block"
+
+
 def test_page_scope_adjudication_keeps_independent_nonblocking_finding_unresolved():
     packet = _verified_page_packet()
     finding = {

@@ -574,9 +574,18 @@ REPAIRABLE_PACKET_DELIVERY_COMPLAINT = re.compile(
     r"(?:source\s+bytes|DIFF_OR_FILES|SOURCE_ARTIFACTS|SOURCE_PAGES)\b",
     re.IGNORECASE,
 )
+# Only structured review-packet locations are eligible for automatic
+# transport repair.  An arbitrary suffix would also match application files
+# such as packet.py, allowing a substantive finding to be replaced.
+PACKET_FIELD_LOCATION = (
+    r"(?:TASK|ACCEPTANCE_CRITERIA|DIFF_OR_FILES|SOURCE_ARTIFACTS|SOURCE_PAGES|"
+    r"SOURCE_FILE_SAMPLES|SOURCE_DELIVERY|TESTS|EVIDENCE|KNOWN_CONSTRAINTS|"
+    r"OUT_OF_SCOPE|PROVENANCE|GATE_EXECUTION_EVIDENCE|SDLC_REVIEW_EVIDENCE)"
+)
 PACKET_FINDING_LOCATION = re.compile(
-    r"^\s*(?:review[_ -]?packet|packet|DIFF_OR_FILES|SOURCE_ARTIFACTS|SOURCE_PAGES|SOURCE_FILE_SAMPLES)"
-    r"(?:\s+overall|[.\[\]:].*)?\s*$",
+    rf"^\s*(?:(?:review[_ -]?packet|packet)"
+    rf"(?:\s+overall|[.:]\s*{PACKET_FIELD_LOCATION}(?:\[\d+\])?)?"
+    rf"|{PACKET_FIELD_LOCATION}(?:\[\d+\])?)\s*$",
     re.IGNORECASE,
 )
 REQUIRED_PACKET_FIELDS = (
@@ -6291,6 +6300,10 @@ def _is_pointer_transport_finding(finding: dict[str, Any]) -> bool:
     observed = str(finding.get("observed_evidence") or "").lower()
     required = str(finding.get("required_fix") or "").lower()
     location = str(finding.get("location") or "").lower()
+    # Source-byte wording also occurs in application defects; a verified page
+    # receipt must never clear a finding against application code.
+    if not PACKET_FINDING_LOCATION.fullmatch(location):
+        return False
     visibility_terms = (
         "inline",
         "pointer",
@@ -6352,18 +6365,17 @@ def _is_verified_page_absence_finding(
         for key in ("location", "observed_evidence", "failure_scenario", "required_fix")
     )
     location = str(finding.get("location") or "").lower()
-    review_scope_location = bool(
+    review_scope_location = bool(PACKET_FINDING_LOCATION.fullmatch(location)) or bool(
         re.match(
-            r"\s*(?:review[_\s-]?packet(?:[.\s:/]|$)|source[_\s-]?pages?(?:[.\s:/]|$)|"
-            r"(?:chunk|page)[\s_-]+visibility(?:[.\s:/]|$)|"
-            r"managed[_\s-]?prompt[_\s-]?manifest(?:[.\s:/]|$)|"
-            r"packet[\s_-]+transport(?:[.\s:/]|$))",
+            r"^\s*(?:(?:chunk|page)[\s_-]+visibility|"
+            r"managed[_\s-]?prompt[_\s-]?manifest|(?:review[\s_-]+)?packet[\s_-]+transport)"
+            r"(?:\s*$|\s*[:/]\s*)",
             location,
             flags=re.IGNORECASE,
         )
     ) or bool(
-        re.search(
-            r"\b(?:pages?|chunks?)\s+\d+\s*[-–]\s*\d+\s*\([^)]{0,80}\b(?:missing|omitted|absent)\b",
+        re.match(
+            r"^\s*(?:pages?|chunks?)\s+\d+\s*[-–]\s*\d+\s*\([^)]{0,80}\b(?:missing|omitted|absent)\b",
             location,
             flags=re.IGNORECASE,
         )
