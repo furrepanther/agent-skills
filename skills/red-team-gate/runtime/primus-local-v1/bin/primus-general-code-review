@@ -5666,20 +5666,14 @@ def aggregate_grumpy_page_reviews(
             complete = False
             problems.append(f"page {index} result does not match its final route receipt")
             continue
-        merge = result.get("merge_decision")
-        decision = merge.get("decision") if isinstance(merge, dict) else None
-        findings, gaps, risks = result.get("findings"), result.get("test_assertion_gaps"), result.get("residual_risks")
-        if (
-            decision not in {"block", "insufficient_evidence", "no_blocking_defect_found"}
-            or not isinstance(findings, list) or not isinstance(gaps, list) or not isinstance(risks, list)
-            or any(not isinstance(finding, dict) or type(finding.get("blocking")) is not bool for finding in findings)
-        ):
+        decision, blocking_findings, validation_error = summarize_grumpy_final_result(result)
+        if validation_error:
             complete = False
             problems.append(f"page {index} has an invalid review result")
             continue
-        if decision == "block" or any(finding["blocking"] for finding in findings):
+        if decision == "block" or blocking_findings:
             blocked = True
-        elif decision == "insufficient_evidence" or findings or gaps or risks:
+        elif decision == "insufficient_evidence":
             insufficient = True
     decision = "block" if blocked else "insufficient_evidence" if not complete or insufficient else "no_blocking_defect_found"
     return {

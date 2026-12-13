@@ -52,7 +52,8 @@ def test_all_pages_with_matched_local_receipts_can_complete():
 
 @pytest.mark.parametrize("mutation", ["missing", "duplicate", "reordered", "wrong_page", "missing_receipt",
                                        "wrong_receipt", "cloud", "wrong_result_route", "wrong_adapter", "wrong_lane",
-                                       "duplicate_request", "unknown_request", "bad_result", "parse_error"])
+                                        "duplicate_request", "unknown_request", "bad_result", "untyped_decision",
+                                        "untyped_injection_observations", "parse_error"])
 def test_incomplete_or_unattributable_pages_never_complete(mutation):
     artifacts, pages, reviews = _fixture()
     if mutation == "missing":
@@ -83,6 +84,10 @@ def test_incomplete_or_unattributable_pages_never_complete(mutation):
         reviews[0]["result"]["route_evidence"]["request_id"] = "unknown"
     elif mutation == "bad_result":
         reviews[0]["result"]["merge_decision"]["decision"] = "unknown"
+    elif mutation == "untyped_decision":
+        reviews[0]["result"]["merge_decision"]["decision"] = []
+    elif mutation == "untyped_injection_observations":
+        reviews[0]["result"]["prompt_injection_attempts"] = None
     else:
         reviews[0]["parse_error"] = "invalid JSON"
     result = gate.aggregate_grumpy_page_reviews(pages, artifacts, reviews)
@@ -90,7 +95,7 @@ def test_incomplete_or_unattributable_pages_never_complete(mutation):
     assert result["coverage_complete"] is False
 
 
-@pytest.mark.parametrize("kind", ["block", "blocking_finding", "insufficient", "gap", "risk", "nonblocking_finding"])
+@pytest.mark.parametrize("kind", ["block", "blocking_finding", "insufficient", "gap", "risk", "injection", "nonblocking_finding"])
 def test_any_unresolved_page_issue_prevents_empty_boat(kind):
     artifacts, pages, reviews = _fixture()
     result = reviews[1]["result"]
@@ -104,6 +109,8 @@ def test_any_unresolved_page_issue_prevents_empty_boat(kind):
         result["test_assertion_gaps"] = [{"gap": "missing test"}]
     elif kind == "risk":
         result["residual_risks"] = ["unresolved race"]
+    elif kind == "injection":
+        result["prompt_injection_attempts"] = [{"detail": "unresolved"}]
     else:
         result["findings"] = [{"id": "F2", "blocking": False, "disposition": "claimed-resolved"}]
     combined = gate.aggregate_grumpy_page_reviews(pages, artifacts, reviews)
