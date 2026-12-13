@@ -5505,6 +5505,97 @@ def route_receipt_for_dispatch_attempt(
     return receipt
 
 
+def aggregate_grumpy_page_reviews(
+    source_pages: list[dict[str, Any]],
+    expected_artifacts: list[dict[str, Any]],
+    page_reviews: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Combine paged Grumpy results only after exact source and route attribution.
+
+    This is a fail-closed aggregation primitive; it does not dispatch reviews
+    or by itself establish cross-page integration coverage.
+    """
+    if not isinstance(expected_artifacts, list) or not expected_artifacts:
+        raise ValueError("Grumpy page review requires a verified artifact manifest")
+    coverage = validate_source_review_page_sequence(source_pages, expected_artifacts=expected_artifacts)
+    if not isinstance(page_reviews, list):
+        raise ValueError("Grumpy page reviews must be a list")
+    complete = len(page_reviews) == len(source_pages)
+    blocked = False
+    insufficient = False
+    problems: list[str] = []
+    seen_request_ids: set[str] = set()
+    if not complete:
+        problems.append("page result count does not match the verified source sequence")
+    for index, page in enumerate(source_pages):
+        if index >= len(page_reviews):
+            break
+        row = page_reviews[index]
+        identity = source_page_receipt(page)
+        if not isinstance(row, dict) or row.get("source_page") != identity:
+            complete = False
+            problems.append(f"page {index} result identity is missing or mismatched")
+            continue
+        receipts = row.get("route_receipts")
+        result = row.get("result")
+        route = result.get("route_evidence") if isinstance(result, dict) else None
+        if (
+            type(row.get("exit_code")) is not int or row["exit_code"] != 0
+            or row.get("parse_error") not in (None, "")
+            or not isinstance(receipts, list) or not receipts
+            or any(not isinstance(receipt, dict) or receipt.get("lane_id") != "grumpy_final"
+                   or receipt.get("source_page") != identity
+                   or not local_route_receipt_valid(receipt) for receipt in receipts)
+            or not isinstance(route, dict)
+        ):
+            complete = False
+            problems.append(f"page {index} lacks a successful, verified local review")
+            continue
+        request_ids = [receipt.get("request_id") for receipt in receipts]
+        if (
+            any(not isinstance(value, str) or not value.strip() or value.strip().lower() == "unknown" for value in request_ids)
+            or len(set(request_ids)) != len(request_ids)
+            or any(value in seen_request_ids for value in request_ids)
+        ):
+            complete = False
+            problems.append(f"page {index} has a missing or reused route request ID")
+            continue
+        seen_request_ids.update(request_ids)
+        result_receipt = compact_route_receipt({"route_evidence": route}, lane_id="grumpy_final")
+        result_receipt["source_page"] = identity
+        final_receipt = receipts[-1]
+        if (
+            not local_route_receipt_valid(result_receipt)
+            or result_receipt != {key: value for key, value in final_receipt.items() if key != "dispatch_attempt"}
+        ):
+            complete = False
+            problems.append(f"page {index} result does not match its final route receipt")
+            continue
+        merge = result.get("merge_decision")
+        decision = merge.get("decision") if isinstance(merge, dict) else None
+        findings, gaps, risks = result.get("findings"), result.get("test_assertion_gaps"), result.get("residual_risks")
+        if (
+            decision not in {"block", "insufficient_evidence", "no_blocking_defect_found"}
+            or not isinstance(findings, list) or not isinstance(gaps, list) or not isinstance(risks, list)
+            or any(not isinstance(finding, dict) or type(finding.get("blocking")) is not bool for finding in findings)
+        ):
+            complete = False
+            problems.append(f"page {index} has an invalid review result")
+            continue
+        if decision == "block" or any(finding["blocking"] for finding in findings):
+            blocked = True
+        elif decision == "insufficient_evidence" or findings or gaps or risks:
+            insufficient = True
+    decision = "block" if blocked else "insufficient_evidence" if not complete or insufficient else "no_blocking_defect_found"
+    return {
+        "decision": decision,
+        "coverage_complete": complete,
+        "source_page_coverage": coverage,
+        "page_results": deep_copy_json(page_reviews),
+        "problems": problems,
+    }
+
+
 def merge_chunk_findings(chunk_index: int, findings_summary: list[str]) -> list[str]:
     prefix = f"[chunk {chunk_index}] "
     return [prefix + line[2:] if line.startswith("- ") else prefix + line for line in findings_summary]
