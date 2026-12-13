@@ -39,6 +39,20 @@ def main() -> int:
     assert selected == 11900
     assert calls == [11900]
     assert result == {"fit_budget": 11900}
+    calls.clear()
+
+    def cannot_fit(packet, budget):
+        calls.append(budget)
+        raise ValueError("Grumpy review packet preflight failed: cannot fit without loss")
+
+    module.fit_grumpy_packet_to_budget = cannot_fit
+    try:
+        module.compatible_grumpy_packet_for_budget({}, 12000)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("oversized source was accepted")
+    assert calls == [11900, 12000], "caller budget must not silently expand"
     print("grumpy-budget-headroom: pass")
     return 0
 

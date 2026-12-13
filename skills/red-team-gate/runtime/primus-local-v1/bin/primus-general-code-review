@@ -6040,19 +6040,16 @@ def compatible_grumpy_packet_for_budget(
 ) -> tuple[dict[str, Any], int]:
     """Select a headroom-safe Grumpy tier that preserves a complete packet.
 
-    Grumpy is a child reviewer just like an SDLC lane. A packet that cannot be
-    represented losslessly at the headroom-safe tier may use the public tier or
-    the next locally-validated tier; unrelated packet errors remain fail-closed.
+    Grumpy is a child reviewer just like an SDLC lane. Try the requested tier
+    with headroom, then the requested tier itself. Never silently enlarge the
+    caller's bound: it may encode the live router's prompt capacity.
     """
     requested = safe_review_chars(requested_budget)
     headroom_budget = max(
         MIN_SAFE_LANE_REVIEW_CHARS,
         requested - LANE_COMPACTION_HEADROOM_CHARS,
     )
-    candidates = tuple(dict.fromkeys(
-        (headroom_budget, requested)
-        + tuple(budget for budget in VALIDATED_LANE_REVIEW_CHAR_CAPS if budget > requested)
-    ))
+    candidates = tuple(dict.fromkeys((headroom_budget, requested)))
     last_fit_error: ValueError | None = None
     for budget in candidates:
         try:
