@@ -1024,6 +1024,9 @@ def full_artifacts_transport_attestation(packet: dict[str, Any]) -> dict[str, An
         return None
     if not isinstance(artifacts, list) or not artifacts:
         raise ValueError("FULL_ARTIFACTS must be a non-empty list when supplied")
+    # Pointer-backed and inline source must obey the same unique-path and
+    # exact-byte rules; otherwise a path-to-digest mapping can hide an entry.
+    artifacts, _ = _canonical_source_artifacts(artifacts)
 
     refs: list[str] = []
     digests: list[str] = []
@@ -1350,6 +1353,7 @@ def _source_review_pages_from_artifacts(
     """
     if not isinstance(artifacts, list) or not artifacts:
         raise ValueError("source page hydration requires non-empty FULL_ARTIFACTS")
+    artifacts, _ = _canonical_source_artifacts(artifacts)
     page_bytes = int(page_bytes)
     if page_bytes < 256:
         raise ValueError("source review page bound is too small")
@@ -1423,7 +1427,9 @@ def _source_review_pages_from_artifacts(
     return pages
 
 
-def validate_source_review_page_sequence(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def validate_source_review_page_sequence(
+    pages: list[dict[str, Any]], *, expected_artifacts: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Verify that the complete ordered page set reconstructs every source file."""
     if not isinstance(pages, list) or not pages:
         raise ValueError("source page sequence must be a non-empty list")
@@ -1512,6 +1518,17 @@ def validate_source_review_page_sequence(pages: list[dict[str, Any]]) -> list[di
                 raise ValueError(f"single-page source file lacks its complete-file receipt: {path}")
         elif any(complete_flags):
             raise ValueError(f"multi-page source file has a false complete-file receipt: {path}")
+    if expected_artifacts is not None:
+        expected, _ = _canonical_source_artifacts(expected_artifacts)
+        expected_manifest = [
+            (item["path"], item["file_sha256_full"], item["size_bytes"])
+            for item in expected
+        ]
+        actual_manifest = [
+            (path, digests[path], len(content)) for path, content in reconstructed.items()
+        ]
+        if actual_manifest != expected_manifest:
+            raise ValueError("source page sequence does not match the verified artifact manifest")
     return coverage
 
 
@@ -1638,6 +1655,7 @@ def _hydrate_source_review_pages(
         raise RuntimeError("temporary evidence pointer contains no FULL_ARTIFACTS for source hydration")
     full_artifacts_transport_attestation(packet)
     pages = _source_review_pages_from_artifacts(artifacts)
+    validate_source_review_page_sequence(pages, expected_artifacts=artifacts)
     samples, samples_sha256 = _source_file_samples_from_artifacts(artifacts)
     return pages, samples, samples_sha256, source_packet_sha256
 
