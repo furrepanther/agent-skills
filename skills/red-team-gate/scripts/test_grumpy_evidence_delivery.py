@@ -146,6 +146,23 @@ def main() -> int:
         pass
     else:
         raise AssertionError("conflicting shared lane fields were accepted")
+    decision = {"decision": "insufficient_evidence", "reason": "unresolved gap", "confidence": "high"}
+    observations = [{"chunk_index": 1, "merge_decision": decision, "findings": [finding]}]
+    decision_factored = parent.compact_grumpy_lane_evidence_tight({"lanes": [
+        {"lane_id": "one", "reviewer_findings": observations},
+        {"lane_id": "two", "reviewer_findings": observations},
+    ]})
+    assert decision_factored["reviewer_merge_decision_table"]["D1"] == decision
+    assert all(lane["reviewer_findings"][0]["merge_decision_ref"] == "D1" for lane in decision_factored["lanes"])
+    decision_expanded = parent.compact_grumpy_lane_evidence(decision_factored)
+    assert all(lane["reviewer_findings"] == observations for lane in decision_expanded["lanes"])
+    decision_factored["lanes"][0]["reviewer_findings"][0]["merge_decision_ref"] = "missing"
+    try:
+        parent.compact_grumpy_lane_evidence(decision_factored)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("missing reviewer decision reference was accepted")
     config = {"base_prompt": str(ROOT / "prompts" / "adversarial_code_checker_prompt_v2_draft.md")}
     doc_prompt = ROOT / "prompts" / "inline_code_documenter_prompt_v0_1.md"
     assert parent.gate_prompt_contract_errors(config, doc_prompt) == {}

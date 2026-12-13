@@ -146,6 +146,23 @@ def test_inline_suffix_preserves_unicode_and_does_not_trust_a_changed_packet():
     assert checker.inline_source_suffix_content(user, packet("different source")) is None
 
 
+def test_grumpy_uses_exact_suffix_when_it_reduces_prompt_before_http_limit():
+    source = ('"quoted" \\ path\n' * 1000) + 'END_SOURCE'
+    review = packet(source)
+    user = checker.build_user_content(review, "packet-id", "packet-hash")
+    schema = checker.load_json(ROOT / "schemas" / "grumpy_compact_response_schema_v1.json")
+    payload, body, mode, full_size = checker.prepare_local_checker_request(
+        model="local-inference-11888", prompt="review", user_content=user, packet=review,
+        temperature=0, max_tokens=4096, response_schema=schema,
+    )
+    assert full_size < checker.MAX_SAFE_LOCAL_REVIEW_REQUEST_BYTES
+    assert mode == "inline_source_suffix"
+    assert len(body) < full_size
+    assert payload["messages"][1]["content"].endswith(source)
+    receipt = checker.inline_source_delivery_receipt(json.loads(body), review)
+    assert receipt["sha256"] == hashlib.sha256(source.encode()).hexdigest()
+
+
 def test_grumpy_still_fails_closed_if_complete_suffix_cannot_fit(monkeypatch):
     review = packet("source" * 3000)
     user = checker.build_user_content(review, "packet-id", "packet-hash")

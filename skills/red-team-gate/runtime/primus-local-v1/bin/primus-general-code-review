@@ -5769,6 +5769,29 @@ def compact_grumpy_lane_evidence(evidence: Any) -> dict[str, Any]:
                 receipt_count += 1
         if not receipt_count:
             raise ValueError("Grumpy route receipt defaults are unreferenced")
+    decision_table = evidence.get("reviewer_merge_decision_table")
+    if decision_table is not None:
+        if not isinstance(decision_table, dict) or not isinstance(lanes, list):
+            raise ValueError("Grumpy reviewer decision table is invalid")
+        used_decisions: set[str] = set()
+        for lane in lanes:
+            if not isinstance(lane, dict):
+                raise ValueError("Grumpy reviewer decision lane is invalid")
+            observations = lane.get("reviewer_findings", [])
+            if not isinstance(observations, list):
+                raise ValueError("Grumpy reviewer observations are invalid")
+            for observation in observations:
+                if not isinstance(observation, dict):
+                    raise ValueError("Grumpy reviewer observation is invalid")
+                if "merge_decision_ref" not in observation:
+                    continue
+                ref = observation.pop("merge_decision_ref")
+                if not isinstance(ref, str) or ref not in decision_table or "merge_decision" in observation or not isinstance(decision_table[ref], dict):
+                    raise ValueError("Grumpy reviewer decision reference is invalid")
+                observation["merge_decision"] = deep_copy_json(decision_table[ref])
+                used_decisions.add(ref)
+        if used_decisions != set(decision_table):
+            raise ValueError("Grumpy reviewer decision table contains unreferenced entries")
     table = evidence.get("source_page_coverage_table")
     if table is not None:
         if not isinstance(table, dict) or not isinstance(evidence.get("lanes"), list):
@@ -5925,6 +5948,33 @@ def compact_grumpy_lane_evidence_tight(evidence: Any) -> dict[str, Any]:
                     del lane[key]
             compact["lane_shared_fields"] = shared
             compact["lane_shared_fields_encoding"] = "These fields apply unchanged to each lane."
+    observations = [
+        observation
+        for lane in tight_lanes
+        for observation in lane.get("reviewer_findings", [])
+        if isinstance(observation, dict)
+    ]
+    decision_counts: dict[str, int] = {}
+    for observation in observations:
+        decision = observation.get("merge_decision")
+        if isinstance(decision, dict):
+            key = json.dumps(decision, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+            decision_counts[key] = decision_counts.get(key, 0) + 1
+    decision_table: dict[str, Any] = {}
+    decision_ids: dict[str, str] = {}
+    for observation in observations:
+        decision = observation.get("merge_decision")
+        if not isinstance(decision, dict):
+            continue
+        key = json.dumps(decision, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+        if decision_counts[key] > 1:
+            ref = decision_ids.setdefault(key, f"D{len(decision_ids) + 1}")
+            decision_table[ref] = deep_copy_json(decision)
+            observation["merge_decision_ref"] = ref
+            del observation["merge_decision"]
+    if decision_table:
+        compact["reviewer_merge_decision_table"] = decision_table
+        compact["reviewer_merge_decision_encoding"] = "Each merge_decision_ref names the full decision in reviewer_merge_decision_table."
     compact["lane_ledger_compaction"] = (
         "tight: all lane identities, findings, source-page coverage, and route receipts retained"
     )
