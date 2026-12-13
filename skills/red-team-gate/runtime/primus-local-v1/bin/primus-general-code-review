@@ -7395,11 +7395,60 @@ def decision_rank(decision: str) -> int:
 
 
 def final_exit_code(final_decision: str, grumpy_returncode: int, failed_sdlc: bool) -> int:
-    if final_decision in {"block", "insufficient_evidence"}:
+    if final_decision != "no_blocking_defect_found":
         return 2
     if grumpy_returncode != 0 or failed_sdlc:
         return 2
     return 0
+
+
+def summarize_grumpy_final_result(
+    result: Any, *, transport_resolution_verified: bool = False,
+) -> tuple[str, int, str]:
+    """Reject incomplete or contradictory child output at the parent boundary."""
+    if not isinstance(result, dict):
+        return "", 0, "Grumpy result is not an object"
+    merge = result.get("merge_decision")
+    decision = merge.get("decision") if isinstance(merge, dict) else None
+    if not isinstance(decision, str) or decision not in {"block", "insufficient_evidence", "no_blocking_defect_found"}:
+        return "", 0, "Grumpy result has a missing or invalid decision"
+    findings = result.get("findings")
+    gaps = result.get("test_assertion_gaps")
+    risks = result.get("residual_risks")
+    if (
+        not isinstance(findings, list) or not isinstance(gaps, list) or not isinstance(risks, list)
+        or any(not isinstance(item, dict) or type(item.get("blocking")) is not bool for item in findings)
+    ):
+        return "", 0, "Grumpy findings, gaps, or risks are missing or invalid"
+    blocking = sum(item["blocking"] for item in findings)
+    if blocking:
+        return "block", blocking, ""
+    resolved_transport_only = (
+        transport_resolution_verified
+        and all(item.get("disposition") in {"verified_pointer_transport", "verified_source_page_scope"}
+                for item in findings)
+    )
+    if decision == "no_blocking_defect_found" and (gaps or risks or (findings and not resolved_transport_only)):
+        return "insufficient_evidence", 0, ""
+    return decision, 0, ""
+
+
+def grumpy_result_matches_final_route(result: Any, receipt: Any) -> bool:
+    """Bind the accepted child result to the last verified inline dispatch."""
+    if not isinstance(result, dict) or not isinstance(receipt, dict):
+        return False
+    route = result.get("route_evidence")
+    if not isinstance(route, dict):
+        return False
+    try:
+        result_receipt = compact_route_receipt({"route_evidence": route}, lane_id="grumpy_final")
+        result_receipt["source_page"] = source_page_receipt(None)
+        return (
+            local_route_receipt_valid(result_receipt)
+            and result_receipt == {key: value for key, value in receipt.items() if key != "dispatch_attempt"}
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def inline_documentation_status(
@@ -7421,15 +7470,25 @@ def final_review_decision(
     failed_sdlc: bool,
     grumpy_returncode: int,
     grumpy_parse_error: str,
-    grumpy_route_receipts_valid: bool = True,
+    grumpy_route_receipts_valid: bool = False,
     grumpy_decision: str,
+    grumpy_blocking_findings: int | None = None,
     failed_inline_doc: bool,
 ) -> tuple[str, list[str]]:
     # Inline documentation is a required review lane for code packets. If it
     # fails, the overall review is incomplete even when SDLC and Grumpy are clean.
     candidates: list[str] = []
-    if grumpy_decision:
+    valid_grumpy_decision = isinstance(grumpy_decision, str) and grumpy_decision in {
+        "block", "insufficient_evidence", "no_blocking_defect_found",
+    }
+    if valid_grumpy_decision:
         candidates.append(grumpy_decision)
+    else:
+        candidates.append("insufficient_evidence")
+    if type(grumpy_blocking_findings) is not int or grumpy_blocking_findings < 0:
+        candidates.append("insufficient_evidence")
+    elif grumpy_blocking_findings:
+        candidates.append("block")
     if blocking_sdlc:
         candidates.append("block")
     elif (
@@ -7454,7 +7513,13 @@ def final_review_decision(
     if failed_inline_doc:
         reasons.append("inline documentation pass did not complete cleanly")
     if grumpy_parse_error:
-        reasons.append("Grumpy final result was invalid JSON")
+        reasons.append("Grumpy final result was invalid or incomplete")
+    if not valid_grumpy_decision:
+        reasons.append("Grumpy final decision is missing or invalid")
+    if type(grumpy_blocking_findings) is not int or grumpy_blocking_findings < 0:
+        reasons.append("Grumpy blocking-finding count is invalid")
+    elif grumpy_blocking_findings:
+        reasons.append("Grumpy final reported blocking findings")
     if grumpy_returncode != 0:
         reasons.append("Grumpy final pass did not complete cleanly")
     if not grumpy_route_receipts_valid:
@@ -8356,8 +8421,10 @@ def main() -> int:
         # optional Grumpy repair. A real test/security blocker must remain;
         # only a finding whose requested fix is already satisfied by the
         # verified pointer/page receipt may be cleared.
+        grumpy_transport_resolution_verified = False
         if grumpy_proc.returncode == 0 and not grumpy_parse_error:
             if resolve_verified_pointer_transport_block(grumpy_result, grumpy_packet):
+                grumpy_transport_resolution_verified = True
                 write_json(grumpy_output, grumpy_result)
 
         inline_doc_output = args.raw_dir / "inline_documentation.result.json"
@@ -8513,15 +8580,17 @@ def main() -> int:
     failed_inline_doc = inline_doc_status == "failed"
     grumpy_decision = ""
     grumpy_findings = 0
-    if isinstance(grumpy_result, dict) and not grumpy_parse_error:
-        merge = grumpy_result.get("merge_decision") if isinstance(grumpy_result.get("merge_decision"), dict) else {}
-        grumpy_decision = str(merge.get("decision") or "")
-        findings = grumpy_result.get("findings") if isinstance(grumpy_result.get("findings"), list) else []
-        grumpy_findings = sum(1 for item in findings if isinstance(item, dict) and item.get("blocking"))
+    if grumpy_proc.returncode == 0 and not grumpy_parse_error:
+        grumpy_decision, grumpy_findings, validation_error = summarize_grumpy_final_result(
+            grumpy_result, transport_resolution_verified=grumpy_transport_resolution_verified,
+        )
+        if validation_error:
+            grumpy_parse_error = validation_error
     grumpy_route_receipts_valid = (
         len(grumpy_route_receipts) == grumpy_dispatch_count
         and grumpy_dispatch_count > 0
         and all(local_route_receipt_valid(item) for item in grumpy_route_receipts)
+        and grumpy_result_matches_final_route(grumpy_result, grumpy_route_receipts[-1])
     )
 
     final_decision, reasons = final_review_decision(
@@ -8532,6 +8601,7 @@ def main() -> int:
         grumpy_parse_error=grumpy_parse_error,
         grumpy_route_receipts_valid=grumpy_route_receipts_valid,
         grumpy_decision=grumpy_decision,
+        grumpy_blocking_findings=grumpy_findings,
         failed_inline_doc=failed_inline_doc,
     )
 
