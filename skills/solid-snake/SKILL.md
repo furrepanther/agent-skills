@@ -89,6 +89,12 @@ absolute paths for the complete diff and manifests.  Do not embed whole
 manifests or unrelated changed files.  Preserve the first packet's path and
 hash, then make at most one compact retry with the same review question.
 
+Measure the final checker-normalized payload for each lane after its metadata
+is added, not only the builder output or the parent estimate. On 2026-12-13 a
+11,398-character packet became a 12,297-character Solid Snake payload and was
+correctly rejected before review. If the final payload cannot be shown to fit,
+stop before dispatch; preserve the source and report the missing coverage.
+
 Concrete packet-construction failure to avoid: on 2026-11-24 a bridge review
 packet builder selected several overlapping source windows and serialized
 21,423 bytes before the router call.  The size guard correctly withheld it.
