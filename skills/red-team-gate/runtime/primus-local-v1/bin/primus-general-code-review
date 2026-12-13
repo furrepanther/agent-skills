@@ -1528,8 +1528,9 @@ def validate_source_review_page_sequence(
             (item["path"], item["file_sha256_full"], item["size_bytes"])
             for item in expected
         ]
-        # Python preserves dictionary insertion order; these entries are added
-        # in source-page order, and interleaved paths are rejected above.
+        # Values are bytearrays, so their lengths count UTF-8 bytes. Python
+        # preserves insertion order; entries follow source-page order, and
+        # interleaved paths are rejected above.
         actual_manifest = [
             (path, digests[path], len(content)) for path, content in reconstructed.items()
         ]

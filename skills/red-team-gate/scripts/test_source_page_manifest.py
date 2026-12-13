@@ -59,6 +59,15 @@ def test_page_coverage_rejects_reordered_complete_files():
         gate.validate_source_review_page_sequence(reversed_pages, expected_artifacts=artifacts)
 
 
+def test_interleaved_pages_for_one_file_are_rejected():
+    artifacts = [_artifact("first.py", "a" * 400), _artifact("second.py", "b")]
+    pages = gate._source_review_pages_from_artifacts(artifacts, page_bytes=256)
+    assert len(pages) == 3
+    interleaved = _renumber([pages[0], pages[2], pages[1]])
+    with pytest.raises(ValueError, match="not contiguous"):
+        gate.validate_source_review_page_sequence(interleaved, expected_artifacts=artifacts)
+
+
 def test_valid_ordered_manifest_includes_unicode_multipage_and_empty_file():
     artifacts = [_artifact("first.py", "α 中文 🐍 e\u0301 source\n" * 90), _artifact("empty.py", "")]
     pages = gate._source_review_pages_from_artifacts(artifacts, page_bytes=256)
