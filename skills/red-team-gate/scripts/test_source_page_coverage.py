@@ -44,6 +44,18 @@ def _route_receipt(lane_id: str, page_index: int) -> dict:
         "request_id": f"req-{lane_id}-{page_index}",
         "evidence_ref": f"evidence-{lane_id}-{page_index}",
         "route_evidence_present": True,
+        "source_delivery": {
+            "transport": "verified_source_page_suffix",
+            "complete": True,
+            "sha256": ("b" if page_index == 0 else "c") * 64,
+            "size_bytes": 256,
+            "page_index": page_index,
+            "page_count": 2,
+            "path": "repo/example.py",
+            "file_sha256_full": "a" * 64,
+            "byte_start": page_index * 256,
+            "byte_end": (page_index + 1) * 256,
+        },
         "source_page": {
             "source_page_present": True,
             "page_index": page_index,

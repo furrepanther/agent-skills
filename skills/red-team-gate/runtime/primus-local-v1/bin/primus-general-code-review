@@ -5345,7 +5345,26 @@ def local_route_receipt_valid(receipt: dict[str, Any]) -> bool:
     if receipt.get("review_request_mode") == "inline_source_suffix" and "source_delivery" not in receipt:
         return False
     source_delivery = receipt.get("source_delivery")
-    if "source_delivery" in receipt and not (
+    page = receipt.get("source_page")
+    if isinstance(page, dict) and page.get("source_page_present") is True:
+        if not (
+            isinstance(source_delivery, dict)
+            and source_delivery.get("transport") == "verified_source_page_suffix"
+            and source_delivery.get("complete") is True
+            and type(source_delivery.get("size_bytes")) is int
+            and source_delivery["size_bytes"] >= 0
+            and all(type(source_delivery.get(field)) is int for field in (
+                "page_index", "page_count", "byte_start", "byte_end"
+            ))
+            and re.fullmatch(r"[0-9a-f]{64}", str(source_delivery.get("sha256") or "")) is not None
+            and source_delivery["sha256"] == page.get("page_sha256_full")
+            and source_delivery["size_bytes"] == page.get("size_bytes")
+            and all(source_delivery.get(field) == page.get(field) for field in (
+                "page_index", "page_count", "path", "file_sha256_full", "byte_start", "byte_end"
+            ))
+        ):
+            return False
+    elif "source_delivery" in receipt and not (
         isinstance(source_delivery, dict)
         and source_delivery.get("transport") == "inline_source_suffix"
         and source_delivery.get("complete") is True
@@ -5373,13 +5392,17 @@ def local_route_receipt_valid(receipt: dict[str, Any]) -> bool:
     )
 
 
-def load_local_route_receipt(path: Path, *, lane_id: str) -> tuple[dict[str, Any], str]:
+def load_local_route_receipt(
+    path: Path, *, lane_id: str, source_page: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str]:
     """Read and validate the source-owned receipt from a non-checker lane."""
     try:
         route = load_json(path)
         if not isinstance(route, dict):
             raise ValueError("route receipt must be an object")
         receipt = compact_route_receipt({"route_evidence": route}, lane_id=lane_id)
+        if source_page is not None:
+            receipt["source_page"] = source_page_receipt(source_page)
         if not local_route_receipt_valid(receipt):
             return receipt, "unverified local route"
         return receipt, ""
@@ -5722,17 +5745,7 @@ def build_grumpy_packet(
     )
     all_route_receipts_present = (
         len(route_receipt_rows) == expected_route_receipt_count
-        and all(
-            receipt.get("route_evidence_present") is True
-            and receipt.get("route_evidence_verified") is True
-            and receipt.get("route_header_consistent") is True
-            and receipt.get("cloud_used") is False
-            and receipt.get("direct_backend_used") is False
-            and receipt.get("router_url") == "http://127.0.0.1:11888/v1"
-            and receipt.get("model_alias") == DEFAULT_GRUMPY_MODEL
-            and bool(receipt.get("request_id"))
-            for receipt in route_receipt_rows
-        )
+        and all(local_route_receipt_valid(receipt) for receipt in route_receipt_rows)
     )
     packet["GATE_EXECUTION_EVIDENCE"] = {
         "inference_mode": "local",
@@ -7668,7 +7681,8 @@ def main() -> int:
                 if inline_doc_proc.returncode == 0:
                     chunk_result, chunk_parse_error = load_json_or_error(inline_doc_chunk_output, documentation=True)
                 route_receipt, route_error = load_local_route_receipt(
-                    inline_doc_chunk_route, lane_id="inline_documentation"
+                    inline_doc_chunk_route, lane_id="inline_documentation",
+                    source_page=inline_doc_source_page,
                 )
                 if route_error:
                     inline_doc_exit_code = max(inline_doc_exit_code, 1)

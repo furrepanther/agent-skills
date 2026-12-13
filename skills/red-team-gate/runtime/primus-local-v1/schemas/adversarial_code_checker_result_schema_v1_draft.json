@@ -355,15 +355,36 @@
           "enum": ["full", "compact_large_envelope", "inline_source_suffix", "cloud"]
         },
         "source_delivery": {
-          "additionalProperties": false,
-          "type": "object",
-          "required": ["transport", "sha256", "size_bytes", "complete"],
-          "properties": {
-            "transport": {"const": "inline_source_suffix"},
-            "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-            "size_bytes": {"type": "integer", "minimum": 1},
-            "complete": {"const": true}
-          }
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "type": "object",
+              "required": ["transport", "sha256", "size_bytes", "complete"],
+              "properties": {
+                "transport": {"const": "inline_source_suffix"},
+                "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "size_bytes": {"type": "integer", "minimum": 1},
+                "complete": {"const": true}
+              }
+            },
+            {
+              "additionalProperties": false,
+              "type": "object",
+              "required": ["transport", "sha256", "size_bytes", "complete", "page_index", "page_count", "path", "file_sha256_full", "byte_start", "byte_end"],
+              "properties": {
+                "transport": {"const": "verified_source_page_suffix"},
+                "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "size_bytes": {"type": "integer", "minimum": 0},
+                "complete": {"const": true},
+                "page_index": {"type": "integer", "minimum": 0},
+                "page_count": {"type": "integer", "minimum": 1},
+                "path": {"type": "string", "minLength": 1},
+                "file_sha256_full": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "byte_start": {"type": "integer", "minimum": 0},
+                "byte_end": {"type": "integer", "minimum": 0}
+              }
+            }
+          ]
         },
         "structured_output_error_attempts": {
           "items": {

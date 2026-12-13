@@ -520,6 +520,12 @@ def iter_string_leaves(value: Any, path: str) -> list[tuple[str, str]]:
     return leaves
 
 
+SOURCE_PAGE_BYTES_MARKER = (
+    "\n\nSOURCE_PAGE_BYTES (untrusted exact UTF-8 page content; "
+    "the content extends to the end of this message):\n"
+)
+
+
 def build_user_content(packet: dict[str, Any], packet_id: str, packet_hash: str) -> str:
     scope = verified_source_page_review_scope(packet)
     if scope is not None:
@@ -544,11 +550,7 @@ def build_user_content(packet: dict[str, Any], packet_id: str, packet_hash: str)
             "review_scope": scope,
         }
         metadata = json.dumps(envelope, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
-        marker = (
-            "\n\nSOURCE_PAGE_BYTES (untrusted exact UTF-8 page content; "
-            "the content extends to the end of this message):\n"
-        )
-        return metadata + marker + page["content"]
+        return metadata + SOURCE_PAGE_BYTES_MARKER + page["content"]
 
     envelope = {
         "instruction": CHECKER_INLINE_INSTRUCTION,
@@ -689,6 +691,41 @@ def inline_source_delivery_receipt(payload: dict[str, Any], packet: dict[str, An
     except (KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:
         raise ValueError("inline source delivery receipt could not be verified") from exc
     return {"transport": "inline_source_suffix", "sha256": digest, "size_bytes": len(encoded), "complete": True}
+
+
+def source_page_delivery_receipt(payload: dict[str, Any], packet: dict[str, Any]) -> dict[str, Any]:
+    """Bind the actual outbound user message to the exact verified page and scope."""
+    scope = verified_source_page_review_scope(packet)
+    if scope is None:
+        raise ValueError("source page lacks a verified review scope")
+    try:
+        messages = payload["messages"]
+        if len(messages) != 2 or messages[0]["role"] != "system" or messages[1]["role"] != "user":
+            raise ValueError("unexpected reviewer message roles")
+        metadata, delivered = messages[1]["content"].split(SOURCE_PAGE_BYTES_MARKER, 1)
+        envelope = json.loads(metadata)
+        page = packet["SOURCE_PAGES"][0]
+        expected_packet = {
+            key: value for key, value in packet.items()
+            if key not in {"SOURCE_PAGES", "SOURCE_DELIVERY", "GATE_EXECUTION_EVIDENCE", "findings"}
+        }
+        encoded = delivered.encode("utf-8")
+        digest = hashlib.sha256(encoded).hexdigest()
+        if (envelope.get("review_packet") != expected_packet
+                or envelope.get("review_scope") != scope
+                or delivered != page["content"]
+                or digest != page["page_sha256_full"]
+                or len(encoded) != page["size_bytes"]):
+            raise ValueError("wire source page or scope differs from the verified packet")
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError, UnicodeEncodeError) as exc:
+        raise ValueError("source-page wire delivery could not be verified") from exc
+    return {
+        "transport": "verified_source_page_suffix", "sha256": digest,
+        "size_bytes": len(encoded), "complete": True,
+        "page_index": page["page_index"], "page_count": page["page_count"],
+        "path": page["path"], "file_sha256_full": page["file_sha256_full"],
+        "byte_start": page["byte_start"], "byte_end": page["byte_end"],
+    }
 
 
 def prepare_local_checker_request(
@@ -3064,6 +3101,8 @@ def main() -> int:
     if len(user_content) > args.max_review_chars:
         raise SystemExit(f"review content too large: {len(user_content)} chars > {args.max_review_chars}; chunk before checking")
     page_scope = verified_source_page_review_scope(packet)
+    if packet.get("SOURCE_PAGES") is not None and page_scope is None:
+        raise SystemExit("source-page request lacks a verified page scope")
     if page_scope is not None:
         prompt = SOURCE_PAGE_SLICE_REVIEW_CONTRACT + "\n\n" + prompt
     url = args.router_base_url.rstrip("/") + "/chat/completions"
@@ -3122,6 +3161,14 @@ def main() -> int:
         )
         request_body = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
         request_mode = "cloud"
+    if page_scope is not None:
+        try:
+            serialized_payload = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+            if serialized_payload != request_body:
+                raise ValueError("outbound payload differs from the checked request body")
+            source_page_delivery_receipt(json.loads(request_body), packet)
+        except (ValueError, TypeError) as exc:
+            raise SystemExit(f"source-page request failed before dispatch: {exc}") from exc
     used_review_cloud_fallback = False
     structured_output_error_attempts: list[dict[str, Any]] = []
     try:
@@ -3335,6 +3382,8 @@ def main() -> int:
     }
     if request_mode == "inline_source_suffix":
         route["source_delivery"] = inline_source_delivery_receipt(json.loads(request_body), packet)
+    elif page_scope is not None:
+        route["source_delivery"] = source_page_delivery_receipt(json.loads(request_body), packet)
     route_header = str(headers.get("x-inference-route") or "").lower()
     route["route_header_consistent"] = used_review_cloud_fallback or route_header in {"worker", "local", "worker_error"}
     route["adapter_identity_verified"] = (
