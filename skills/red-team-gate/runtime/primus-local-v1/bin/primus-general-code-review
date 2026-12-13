@@ -4129,6 +4129,10 @@ def temporary_evidence_source_metadata(
 def write_temporary_evidence_record(packet: dict[str, Any]) -> dict[str, Any]:
     """Persist complete review evidence before compacting the lane handoff."""
     content = json.dumps(packet, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    # Establish that the exact serialized packet fits the bounded manifest
+    # before any Memory Fabric lookup or write. A packet that cannot be stored
+    # must not add load to the live semantic path merely to discover that fact.
+    chunks = _split_temporary_evidence_content(content)
     content_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
     packet_sha256 = hashlib.sha256(
         json.dumps(packet, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -4189,7 +4193,7 @@ def write_temporary_evidence_record(packet: dict[str, Any]) -> dict[str, Any]:
         "cleanup_rule": "delete only this exact memory_id after active review references are released",
         "observed_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
-    if len(_split_temporary_evidence_content(content)) > 1:
+    if len(chunks) > 1:
         return _write_chunked_temporary_evidence_record(
             content=content,
             metadata=metadata,
