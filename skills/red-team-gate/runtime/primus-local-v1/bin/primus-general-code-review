@@ -6643,6 +6643,116 @@ def compatible_grumpy_packet_for_budget(
     raise RuntimeError("no measured Grumpy-review budget candidates were available")
 
 
+def grumpy_packets_for_source_pages(
+    original: dict[str, Any],
+    lane_results: list[dict[str, Any]],
+    source_pages: list[dict[str, Any]],
+    *,
+    requested_budget: int,
+    max_diff_chars: int,
+    max_tests_chars: int,
+    max_constraints_chars: int,
+    pointer_already_verified: bool,
+    verified_source_packet_sha256: str,
+) -> tuple[list[dict[str, Any]], int]:
+    """Prepare every Grumpy page atomically after complete source and lane checks.
+
+    This does not dispatch inference or prove that the live router's tokenizer
+    can fit a request; each child must still perform its own capacity check.
+    The verified digest must come from the completed pointer hydration, not
+    simply from the pointer's unverified claim.
+    """
+    provenance = original.get("PROVENANCE") if isinstance(original, dict) else None
+    pointer = provenance.get("temporary_evidence_pointer") if isinstance(provenance, dict) else None
+    artifacts = original.get("FULL_ARTIFACTS") if isinstance(original, dict) else None
+    if (
+        pointer_already_verified is not True or not isinstance(provenance, dict)
+        or provenance.get("pointer_verified") is not True or not isinstance(pointer, dict)
+        or pointer.get("verified") is not True or pointer.get("retention_verified") is not True
+        or not isinstance(artifacts, list) or not artifacts
+    ):
+        raise ValueError("Grumpy page planning requires a verified complete source pointer")
+    claimed_digest = pointer.get("source_packet_sha256") or pointer.get("packet_sha256")
+    if (not isinstance(verified_source_packet_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", verified_source_packet_sha256) is None
+            or claimed_digest != verified_source_packet_sha256
+            or (pointer.get("source_packet_sha256") and pointer.get("packet_sha256")
+                and pointer["source_packet_sha256"] != pointer["packet_sha256"])):
+        raise ValueError("Grumpy page planning requires the digest of the hydrated source packet")
+    attestation = full_artifacts_transport_attestation(original)
+    if attestation != provenance.get("full_artifacts_transport") or attestation.get("transport") != "pointer_backed_complete_bytes":
+        raise ValueError("Grumpy page planning source attestation does not match the complete artifacts")
+    validate_source_review_page_sequence(source_pages, expected_artifacts=artifacts)
+    if not isinstance(lane_results, list) or not lane_results:
+        raise ValueError("Grumpy page planning requires completed reviewer lanes")
+    plan = [source_page_receipt(page) for page in source_pages]
+    expected_indices = list(range(len(source_pages)))
+    lane_ids: set[str] = set()
+    request_ids: set[str] = set()
+    for lane in lane_results:
+        if not isinstance(lane, dict):
+            raise ValueError("Grumpy page planning found an invalid reviewer lane")
+        lane_id = lane.get("lane_id")
+        receipts, coverage = lane.get("route_receipts"), lane.get("source_page_coverage")
+        if (
+            not isinstance(lane_id, str) or not lane_id or lane_id in lane_ids or lane.get("status") != "ok"
+            or lane.get("decision") not in {"block", "insufficient_evidence", "no_blocking_defect_found"}
+            or type(lane.get("blocking_findings")) is not int or lane["blocking_findings"] < 0
+            or not isinstance(receipts, list) or not isinstance(coverage, dict)
+            or coverage.get("complete") is not True
+            or type(coverage.get("expected_page_count")) is not int
+            or coverage.get("expected_page_count") != len(source_pages)
+            or not isinstance(coverage.get("covered_page_indices"), list)
+            or any(type(value) is not int for value in coverage["covered_page_indices"])
+            or coverage.get("covered_page_indices") != expected_indices
+            or type(coverage.get("expected_route_receipt_count")) is not int
+            or coverage.get("expected_route_receipt_count") != len(receipts)
+            or not route_receipt_pages_cover_plan(receipts, plan)
+            or any(not isinstance(receipt, dict) or receipt.get("lane_id") != lane_id
+                   or not local_route_receipt_valid(receipt) for receipt in receipts)
+        ):
+            raise ValueError("Grumpy page planning found incomplete reviewer source or route evidence")
+        lane_ids.add(lane_id)
+        for receipt in receipts:
+            request_id = receipt.get("request_id")
+            if (not isinstance(request_id, str) or not request_id.strip() or request_id != request_id.strip()
+                    or request_id.lower() == "unknown" or request_id in request_ids):
+                raise ValueError("Grumpy page planning found a missing or reused route request ID")
+            request_ids.add(request_id)
+    samples, samples_sha256 = _source_file_samples_from_artifacts(artifacts)
+    packets: list[dict[str, Any]] = []
+    selected_budget = int(requested_budget)
+    for page in source_pages:
+        page_original = _attach_source_review_page(
+            original, pointer=pointer, source_page=page, source_samples=samples,
+            source_samples_sha256=samples_sha256, lane_id="grumpy_final",
+        )
+        packet = build_grumpy_packet(
+            page_original, lane_results, max_diff_chars, max_tests_chars, max_constraints_chars,
+            include_source_page=True, source_page_review_plan=plan,
+        )
+        execution = packet.get("GATE_EXECUTION_EVIDENCE")
+        if not isinstance(execution, dict) or any(execution.get(key) is not True for key in (
+            "all_source_pages_covered_by_every_lane", "all_lane_receipts_present", "route_receipt_page_alignment",
+        )):
+            raise ValueError("Grumpy page planning could not prove complete prior lane coverage")
+        unfitted = packet
+        packet, page_budget = compatible_grumpy_packet_for_budget(unfitted, requested_budget)
+        _require_grumpy_evidence_round_trip(unfitted["SDLC_REVIEW_EVIDENCE"], packet.get("SDLC_REVIEW_EVIDENCE"))
+        plan_fields = {"source_page_review_plan", "source_page_review_plan_refs", "source_page_review_plan_encoding"}
+        fitted_execution = packet.get("GATE_EXECUTION_EVIDENCE")
+        if not isinstance(fitted_execution, dict) or (
+            {key: value for key, value in execution.items() if key not in plan_fields}
+            != {key: value for key, value in fitted_execution.items() if key not in plan_fields}
+        ):
+            raise ValueError("Grumpy page planning changed gate execution evidence")
+        if packet.get("SOURCE_PAGES") != [page] or _restore_grumpy_page_plan(packet) != plan:
+            raise ValueError("Grumpy page planning changed source bytes or page coverage")
+        packets.append(packet)
+        selected_budget = max(selected_budget, page_budget)
+    return packets, selected_budget
+
+
 def is_context_failure(proc: subprocess.CompletedProcess[str], lane_raw: Path) -> bool:
     haystack = proc.stderr or ""
     if lane_raw.exists():
