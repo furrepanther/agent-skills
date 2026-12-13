@@ -221,3 +221,50 @@ def test_grumpy_handoff_rejects_parent_only_page_claim():
     grumpy = parent.build_grumpy_packet({"TASK": "Review page."}, [lane], 1800, 500, 120,
                                         source_page_review_plan=[expected])
     assert grumpy["GATE_EXECUTION_EVIDENCE"]["all_lane_receipts_present"] is True
+
+
+def test_checker_main_accepts_empty_page_fields_on_inline_review(monkeypatch, tmp_path):
+    packet = _packet()
+    packet["SOURCE_PAGES"] = ""
+    packet["SOURCE_DELIVERY"] = ""
+    packet["SOURCE_FILE_SAMPLES"] = ""
+    input_path, prompt_path = tmp_path / "input.json", tmp_path / "prompt.md"
+    schema_path, output_path = tmp_path / "schema.json", tmp_path / "output.json"
+    input_path.write_text(json.dumps(packet), encoding="utf-8")
+    prompt_path.write_text("local review", encoding="utf-8")
+    schema_path.write_text('{"type":"object"}', encoding="utf-8")
+    calls = []
+
+    def fake_request(url, payload, router, poll, attempts):
+        calls.append(payload)
+        response = {"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]}
+        headers = {"x-request-id": "inline-request", "x-inference-route": "worker",
+                   "x-inference-adapter-id": checker.EXPECTED_LOCAL_ROUTER_ADAPTER_ID,
+                   "x-inference-adapter-version": checker.EXPECTED_LOCAL_ROUTER_ADAPTER_VERSION}
+        return response, headers, json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode(), b"{}"
+
+    monkeypatch.setattr(checker, "checker_prompt_contract_defects", lambda prompt: [])
+    monkeypatch.setattr(checker, "local_http_json_with_evidence_and_retries", fake_request)
+    monkeypatch.setattr(sys, "argv", ["checker", "--input", str(input_path), "--output", str(output_path),
+                                    "--prompt-file", str(prompt_path), "--schema-file", str(schema_path)])
+    assert checker.main() == 0
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("missing_key", ["SOURCE_PAGES", "SOURCE_DELIVERY"])
+def test_checker_main_rejects_partially_populated_page_before_dispatch(monkeypatch, tmp_path, missing_key):
+    packet = _packet()
+    packet[missing_key] = ""
+    input_path, prompt_path = tmp_path / "input.json", tmp_path / "prompt.md"
+    schema_path = tmp_path / "schema.json"
+    input_path.write_text(json.dumps(packet), encoding="utf-8")
+    prompt_path.write_text("local review", encoding="utf-8")
+    schema_path.write_text('{"type":"object"}', encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(checker, "checker_prompt_contract_defects", lambda prompt: [])
+    monkeypatch.setattr(checker, "local_http_json_with_evidence_and_retries", lambda *args: calls.append(args))
+    monkeypatch.setattr(sys, "argv", ["checker", "--input", str(input_path),
+                                    "--prompt-file", str(prompt_path), "--schema-file", str(schema_path)])
+    with pytest.raises(SystemExit, match="verified page scope"):
+        checker.main()
+    assert calls == []

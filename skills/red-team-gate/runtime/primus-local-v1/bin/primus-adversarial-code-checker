@@ -3101,7 +3101,10 @@ def main() -> int:
     if len(user_content) > args.max_review_chars:
         raise SystemExit(f"review content too large: {len(user_content)} chars > {args.max_review_chars}; chunk before checking")
     page_scope = verified_source_page_review_scope(packet)
-    if packet.get("SOURCE_PAGES") is not None and page_scope is None:
+    has_page_fields = any(
+        packet.get(key) not in (None, "", [], {}) for key in ("SOURCE_PAGES", "SOURCE_DELIVERY")
+    )
+    if has_page_fields and page_scope is None:
         raise SystemExit("source-page request lacks a verified page scope")
     if page_scope is not None:
         prompt = SOURCE_PAGE_SLICE_REVIEW_CONTRACT + "\n\n" + prompt
