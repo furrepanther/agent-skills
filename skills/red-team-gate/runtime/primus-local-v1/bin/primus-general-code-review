@@ -4296,6 +4296,26 @@ def ensure_temporary_evidence_pointer(packet: dict[str, Any], max_review_chars: 
     candidate = deep_copy_json(packet)
     provenance = candidate.get("PROVENANCE")
     attestation = full_artifacts_transport_attestation(candidate)
+    if candidate.get("FULL_ARTIFACTS") is None:
+        # A pointer created from an inline-only packet cannot be hydrated by
+        # the continuation path, which requires complete source artifacts.
+        # First use an available lossless inline tier; if that is impossible,
+        # reject before writing any temporary Memory Fabric record.
+        existing_pointer = (
+            provenance.get("temporary_evidence_pointer")
+            if isinstance(provenance, dict) else None
+        )
+        force_pointer = (
+            isinstance(provenance, dict)
+            and provenance.get("require_temporary_evidence_pointer") is True
+        )
+        if existing_pointer is None:
+            if force_pointer:
+                raise ValueError("temporary evidence pointer requires non-empty FULL_ARTIFACTS")
+            inline_chars = checker_user_content_chars(candidate)
+            if any(inline_chars <= budget for budget in validated_review_budget_candidates(max_review_chars)):
+                return candidate
+            raise ValueError("inline evidence exceeds validated review tiers; provide complete FULL_ARTIFACTS")
     if attestation is not None:
         if not isinstance(provenance, dict):
             provenance = {}

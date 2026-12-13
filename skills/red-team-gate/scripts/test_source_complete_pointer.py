@@ -195,6 +195,33 @@ def main() -> int:
     assert len(chunks) == 17
     assert len(chunks) <= module.MAX_TEMP_EVIDENCE_CHUNKS
 
+    # An inline-only packet above the default lane tier must not be persisted
+    # as a pointer that can never hydrate FULL_ARTIFACTS. Use the validated
+    # larger inline tier or fail before writing any Memory Fabric record.
+    saved_writer = module.write_temporary_evidence_record
+    module.write_temporary_evidence_record = lambda _packet: (_ for _ in ()).throw(
+        AssertionError("invalid pointer preflight wrote to Memory Fabric")
+    )
+    try:
+        inline = {"TASK": "x" * 20_000, "PROVENANCE": {}}
+        assert module.ensure_temporary_evidence_pointer(inline, 12_000) == inline
+        oversized = {"TASK": "x" * 70_000, "PROVENANCE": {}}
+        try:
+            module.ensure_temporary_evidence_pointer(oversized, 12_000)
+        except ValueError as exc:
+            assert "FULL_ARTIFACTS" in str(exc)
+        else:
+            raise AssertionError("oversized inline evidence was accepted")
+        forced = {"TASK": "small", "PROVENANCE": {"require_temporary_evidence_pointer": True}}
+        try:
+            module.ensure_temporary_evidence_pointer(forced, 12_000)
+        except ValueError as exc:
+            assert "FULL_ARTIFACTS" in str(exc)
+        else:
+            raise AssertionError("unhydratable forced pointer was accepted")
+    finally:
+        module.write_temporary_evidence_record = saved_writer
+
     content = "source-bytes\n" + ("x" * 20_000)
     digest = module._source_content_sha256(content, "repo/example.py")
     artifact = {
