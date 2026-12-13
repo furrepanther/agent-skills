@@ -68,6 +68,14 @@ def test_valid_ordered_manifest_includes_unicode_multipage_and_empty_file():
     assert b"".join(page["content"].encode("utf-8") for page in pages if page["path"] == "first.py") == artifacts[0]["content"].encode("utf-8")
 
 
+def test_missing_optional_size_is_derived_from_utf8_bytes():
+    artifact = _artifact("unicode.py", "α🐍")
+    projected, _ = gate._canonical_source_artifacts([artifact])
+    assert projected[0]["size_bytes"] == len("α🐍".encode("utf-8"))
+    pages = gate._source_review_pages_from_artifacts([artifact], page_bytes=256)
+    assert gate.validate_source_review_page_sequence(pages, expected_artifacts=[artifact])
+
+
 @pytest.mark.parametrize("declared_size", [0, True, 1.0, "1"])
 def test_incorrect_or_untyped_declared_sizes_are_rejected_at_both_boundaries(declared_size):
     artifact = _artifact("skill.md", "a")
