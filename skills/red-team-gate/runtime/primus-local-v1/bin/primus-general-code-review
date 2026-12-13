@@ -577,11 +577,7 @@ REPAIRABLE_PACKET_DELIVERY_COMPLAINT = re.compile(
 # Only structured review-packet locations are eligible for automatic
 # transport repair.  An arbitrary suffix would also match application files
 # such as packet.py, allowing a substantive finding to be replaced.
-PACKET_FIELD_LOCATION = (
-    r"(?:TASK|ACCEPTANCE_CRITERIA|DIFF_OR_FILES|SOURCE_ARTIFACTS|SOURCE_PAGES|"
-    r"SOURCE_FILE_SAMPLES|SOURCE_DELIVERY|TESTS|EVIDENCE|KNOWN_CONSTRAINTS|"
-    r"OUT_OF_SCOPE|PROVENANCE|GATE_EXECUTION_EVIDENCE|SDLC_REVIEW_EVIDENCE)"
-)
+PACKET_FIELD_LOCATION = "(?:" + "|".join(map(re.escape, CHECKER_PACKET_KEYS)) + ")"
 PACKET_FINDING_LOCATION = re.compile(
     rf"^\s*(?:(?:review[_ -]?packet|packet)"
     rf"(?:\s+overall|[.:]\s*{PACKET_FIELD_LOCATION}(?:\[\d+\])?)?"

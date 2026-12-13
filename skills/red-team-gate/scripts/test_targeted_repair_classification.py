@@ -91,6 +91,13 @@ def test_application_file_with_packet_name_cannot_trigger_transport_retry(locati
     assert MODULE.targeted_repair_reason(result, "", _packet(), 0) == ""
 
 
+@pytest.mark.parametrize("field", MODULE.CHECKER_PACKET_KEYS)
+def test_each_normalized_packet_field_has_a_precise_review_location(field):
+    assert MODULE.PACKET_FINDING_LOCATION.fullmatch(field)
+    assert MODULE.PACKET_FINDING_LOCATION.fullmatch("review_packet."+field)
+    assert not MODULE.PACKET_FINDING_LOCATION.fullmatch(field+".py")
+
+
 def test_finding_targeting_review_packet_can_report_missing_source():
     result = {
         "merge_decision": {"decision": "insufficient_evidence", "reason": "source unavailable"},

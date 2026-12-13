@@ -268,6 +268,18 @@ def test_review_packet_filename_is_not_a_page_visibility_location():
     assert result["merge_decision"]["decision"] == "block"
 
 
+def test_page_range_location_is_recognized_only_at_review_scope():
+    finding = {
+        "location": "pages 2-11 (missing from output)",
+        "observed_evidence": "pages 2-11 are missing from the review output",
+        "required_fix": "provide the missing pages for review",
+    }
+    packet = _verified_page_packet()
+    assert MODULE._is_verified_page_absence_finding(finding, packet) is True
+    finding["location"] = "review_packet.py: pages 2-11 (missing from output)"
+    assert MODULE._is_verified_page_absence_finding(finding, packet) is False
+
+
 def test_page_scope_adjudication_keeps_independent_nonblocking_finding_unresolved():
     packet = _verified_page_packet()
     finding = {
