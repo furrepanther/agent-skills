@@ -236,6 +236,43 @@ def test_page_scope_adjudication_keeps_independent_code_finding_blocking():
     assert result["merge_decision"]["decision"] == "block"
 
 
+def test_page_scope_adjudication_keeps_independent_nonblocking_finding_unresolved():
+    packet = _verified_page_packet()
+    finding = {
+        "id": "independent-observation",
+        "blocking": False,
+        "location": "cache identity check",
+        "observed_evidence": "an independent test gap remains",
+        "required_fix": "verify the cache identity boundary",
+    }
+    result = {
+        "merge_decision": {"decision": "block", "reason": "page omission and code observation"},
+        "findings": [_false_absence_finding(), finding],
+    }
+
+    assert MODULE.resolve_verified_pointer_transport_block(result, packet) is True
+    assert result["findings"][0]["disposition"] == "verified_source_page_scope"
+    assert result["findings"][1] == finding
+    assert result["merge_decision"]["decision"] == "insufficient_evidence"
+    assert "page omission and code observation" in result["merge_decision"]["reason"]
+
+
+def test_page_scope_adjudication_preserves_independent_gaps_and_risks():
+    for field, value in (
+        ("test_assertion_gaps", [{"requirement_id": "R1", "gap": "Recovery is untested."}]),
+        ("residual_risks", ["A worker may remain orphaned."]),
+    ):
+        result = {
+            "merge_decision": {"decision": "block", "reason": "page omission"},
+            "findings": [_false_absence_finding()],
+            field: value,
+        }
+
+        assert MODULE.resolve_verified_pointer_transport_block(result, _verified_page_packet()) is True
+        assert result[field] == value
+        assert result["merge_decision"]["decision"] == "insufficient_evidence"
+
+
 def test_invalid_page_receipt_does_not_clear_page_absence_claim():
     packet = _verified_page_packet()
     packet["SOURCE_DELIVERY"]["reviewer_receipt"] = False

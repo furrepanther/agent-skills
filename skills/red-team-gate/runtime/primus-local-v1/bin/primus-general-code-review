@@ -6485,20 +6485,27 @@ def resolve_verified_pointer_transport_block(
         isinstance(item, dict) and item.get("blocking") is True
         for item in findings
     )
-    if remaining_blocking or (
-        merge.get("decision") == "insufficient_evidence"
-        and any(
-            not isinstance(item, dict)
-            or item.get("disposition") not in {
-                "verified_pointer_transport",
-                "verified_source_page_scope",
-            }
-            for item in findings
+    if remaining_blocking:
+        # Preserve an independent blocker while resolving only the verified
+        # transport complaint.
+        return True
+    undispositioned = any(
+        not isinstance(item, dict)
+        or item.get("disposition") not in {
+            "verified_pointer_transport",
+            "verified_source_page_scope",
+        }
+        for item in findings
+    )
+    if undispositioned or result.get("test_assertion_gaps") or result.get("residual_risks"):
+        # Nonblocking findings, test gaps and risks still require disposition;
+        # resolving a transport complaint does not make them disappear.
+        prior_reason = str(merge.get("reason") or "")
+        merge["decision"] = "insufficient_evidence"
+        merge["reason"] = (
+            "verified transport complaint resolved; independent review evidence remains. "
+            f"Original reviewer reason: {prior_reason}"
         )
-    ):
-        # A mixed result may contain a real semantic/test blocker alongside a
-        # transport complaint. Preserve the real blocker and only clear the
-        # transport finding.
         return True
     merge = result.get("merge_decision")
     merge["decision"] = "no_blocking_defect_found"
