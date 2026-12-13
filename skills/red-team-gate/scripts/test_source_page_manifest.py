@@ -52,6 +52,14 @@ def test_page_coverage_rejects_reordered_complete_files():
         gate.validate_source_review_page_sequence(reversed_pages, expected_artifacts=artifacts)
 
 
+def test_valid_ordered_manifest_includes_unicode_multipage_and_empty_file():
+    artifacts = [_artifact("first.py", "α source\n" * 90), _artifact("empty.py", "")]
+    pages = gate._source_review_pages_from_artifacts(artifacts, page_bytes=256)
+    coverage = gate.validate_source_review_page_sequence(pages, expected_artifacts=artifacts)
+    assert len(coverage) > 2
+    assert coverage[-1]["path"] == "empty.py" and coverage[-1]["size_bytes"] == 0
+
+
 @pytest.mark.parametrize("content", ["", "duplicate source"])
 def test_duplicate_paths_are_rejected_in_pointer_attestation_and_page_generation(content):
     artifact = _artifact("duplicate.py", content)
