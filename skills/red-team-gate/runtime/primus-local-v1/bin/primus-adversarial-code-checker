@@ -129,6 +129,11 @@ def _source_artifact_delivery_defects(packet: dict[str, Any]) -> list[str]:
         actual = hashlib.sha256(content.encode("utf-8")).hexdigest()
         if actual != expected:
             defects.append(f"SOURCE_ARTIFACTS digest mismatch for {path}")
+        declared_size = artifact.get("size_bytes")
+        if declared_size is not None and (
+            type(declared_size) is not int or declared_size != len(content.encode("utf-8"))
+        ):
+            defects.append(f"SOURCE_ARTIFACTS size mismatch for {path}")
         paths.append(path)
         digests.append(expected)
         canonical.append({

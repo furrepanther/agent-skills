@@ -247,6 +247,7 @@ def main() -> int:
         raise AssertionError("unreviewed Grumpy pointer path was accepted")
     too_large = {**artifact, "content": "x" * 70_000}
     too_large["file_sha256_full"] = module._source_content_sha256(too_large["content"], too_large["path"])
+    too_large["size_bytes"] = len(too_large["content"].encode("utf-8"))
     large_packet = {"TASK": "large", "PROVENANCE": {}, "FULL_ARTIFACTS": [too_large], "SOURCE_ARTIFACTS": [too_large]}
     _, large_delivery = module._source_artifacts_from_full_artifacts(large_packet)
     large_packet["PROVENANCE"]["source_delivery"] = large_delivery

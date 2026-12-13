@@ -314,7 +314,9 @@ def validate_artifacts(
             if actual != digest:
                 raise PacketError(f"FULL_ARTIFACTS[{index}] digest does not match content")
             declared_size = artifact.get("size_bytes")
-            if declared_size is not None and declared_size != len(content_bytes):
+            if declared_size is not None and (
+                type(declared_size) is not int or declared_size != len(content_bytes)
+            ):
                 raise PacketError(f"FULL_ARTIFACTS[{index}] size does not match content")
             full_by_path[path] = {
                 "content": content,

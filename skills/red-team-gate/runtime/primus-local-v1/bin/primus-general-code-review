@@ -1098,12 +1098,16 @@ def _canonical_source_artifacts(artifacts: Any) -> tuple[list[dict[str, Any]], s
         actual = _source_content_sha256(content, path)
         if actual != expected:
             raise ValueError(f"SOURCE_ARTIFACTS digest mismatch for {path}")
+        actual_size = len(content.encode("utf-8"))
+        declared_size = artifact.get("size_bytes")
+        if declared_size is not None and (type(declared_size) is not int or declared_size != actual_size):
+            raise ValueError(f"SOURCE_ARTIFACTS size mismatch for {path}")
         seen_paths.add(path)
         projected.append({
             "path": path,
             "content": content,
             "file_sha256_full": expected,
-            "size_bytes": len(content.encode("utf-8")),
+            "size_bytes": actual_size,
         })
     digest = hashlib.sha256(
         json.dumps(
@@ -1524,6 +1528,8 @@ def validate_source_review_page_sequence(
             (item["path"], item["file_sha256_full"], item["size_bytes"])
             for item in expected
         ]
+        # Python preserves dictionary insertion order; these entries are added
+        # in source-page order, and interleaved paths are rejected above.
         actual_manifest = [
             (path, digests[path], len(content)) for path, content in reconstructed.items()
         ]
