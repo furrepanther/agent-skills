@@ -17,7 +17,7 @@ from primus_inference_mode import (
     parse_inference_args,
     validate_local_model_alias,
 )
-from reviewer_prompt_contract import checker_prompt_contract_defects
+from reviewer_prompt_contract import checker_prompt_contract_defects, documentation_prompt_contract_defects
 from source_page_contract import (
     SOURCE_REVIEW_PAGE_MAX_BYTES,
     SOURCE_REVIEW_PAGE_SCHEMA,
@@ -473,6 +473,7 @@ CHECKER_PACKET_KEYS = (
     "SOURCE_FILE_SAMPLES",
     "SOURCE_DELIVERY",
     "GATE_EXECUTION_EVIDENCE",
+    "SDLC_REVIEW_EVIDENCE",
 )
 CHECKER_SCOPE = "primus-general-code-review"
 
@@ -594,7 +595,7 @@ def checker_normalized_packet(packet: dict[str, Any]) -> tuple[dict[str, Any], s
     normalized = {
         key: deep_copy_json(packet.get(key, ""))
         for key in CHECKER_PACKET_KEYS
-        if key != "SOURCE_ARTIFACTS" or "SOURCE_ARTIFACTS" in packet
+        if key not in {"SOURCE_ARTIFACTS", "SDLC_REVIEW_EVIDENCE"} or key in packet
     }
     provenance = normalized.get("PROVENANCE")
     if not isinstance(provenance, dict):
@@ -4291,6 +4292,20 @@ def verify_temporary_evidence_pointer(pointer: dict[str, Any]) -> None:
         _read_chunk_manifest(pointer, record, metadata)
 
 
+def require_inline_grumpy_source(packet: dict[str, Any], max_review_chars: int) -> int:
+    """Fail before writes while Grumpy cannot independently review source pages."""
+    provenance = packet.get("PROVENANCE") if isinstance(packet.get("PROVENANCE"), dict) else {}
+    if provenance.get("temporary_evidence_pointer") or provenance.get("require_temporary_evidence_pointer") is True:
+        raise ValueError("full gate cannot prove Grumpy source-page delivery for pointer-backed evidence")
+    if packet.get("FULL_ARTIFACTS") is None:
+        return max_review_chars
+    inline_chars = checker_user_content_chars(packet)
+    for budget in validated_review_budget_candidates(max_review_chars):
+        if inline_chars <= budget:
+            return budget
+    raise ValueError("full gate cannot prove Grumpy source-page delivery for oversized source artifacts")
+
+
 def ensure_temporary_evidence_pointer(packet: dict[str, Any], max_review_chars: int) -> dict[str, Any]:
     """Attach one verified full-evidence pointer when the lane needs compaction."""
     candidate = deep_copy_json(packet)
@@ -4966,7 +4981,7 @@ def write_compact_grumpy_retry_prompt(directory: Path) -> Path:
         + "\n\nSchema-repair retry contract: emit one minified JSON object only. "
         "Include every required adversarial_checks_performed key, even when "
         "the check is not applicable; use a short evidence statement. Keep "
-        "each value under 120 characters, use at most two findings, and do "
+        "each value under 120 characters, report every distinct finding, and do "
         "not stop after a partial string. Use acceptance_coverage IDs R1, R2, "
         "and later in packet order, and copy normalized packet test IDs T1, "
         "T2, and later into test_assertions_extracted and covered_by_tests."
@@ -4977,27 +4992,11 @@ def write_compact_grumpy_retry_prompt(directory: Path) -> Path:
 
 
 def write_pointer_transport_repair_prompt(directory: Path) -> Path:
-    """Write a one-pass correction prompt for a pointer-visibility false block."""
-    text = """You are Grumpy performing one targeted repair pass.
-The prior result incorrectly treated the absence of inline artifact bytes as a
-blocking defect. Re-evaluate the same packet under this binding rule:
-PROVENANCE.full_artifacts_transport=pointer_backed_complete_bytes,
-complete_bytes_stored=true, inline_bytes_in_lane=false, and a verified
-temporary_evidence_pointer with exact memory/content/packet digests and
-retention proof are complete evidence. Do not emit a finding whose only
-failure scenario or required fix is to demand inline bytes or pointer access.
-Keep any independently evidenced semantic, behavioral, security, or contract
-defect blocking. Return the required minified JSON object only.
-The response must include `acceptance_coverage` with one row per criterion
-using `R1`, `R2`, and later schema IDs, and `test_assertions_extracted` with
-the packet's normalized `T1`, `T2`, and later IDs. Do not use `AC-001` or
-`T001`. `adversarial_checks_performed` must include exactly these keys:
-requirements_coverage, test_assertion_strength, failure_paths,
-async_concurrency, config_default_path_changes, security_auth_policy_bypass,
-persistence_idempotence, external_service_router_behavior,
-prompt_injection_resistance, truncation_missing_context_risk, and
-why_no_block_is_justified. Do not substitute aliases.
-"""
+    """Write a page-scoped retry without treating an archival pointer as source."""
+    text = runtime_prompt_from_doc(
+        DEFAULT_COMPACT_GRUMPY_PROMPT.read_text(encoding="utf-8", errors="replace")
+    ) + "\n\nReassess only actual delivered source bytes. Preserve every independent finding; " \
+        "a pointer or digest by itself does not prove source delivery."
     prompt_path = directory / "pointer_transport_repair.prompt.md"
     prompt_path.write_text("```text\n" + text.strip() + "\n```\n", encoding="utf-8")
     return prompt_path
@@ -5321,6 +5320,20 @@ def local_route_receipt_valid(receipt: dict[str, Any]) -> bool:
     )
 
 
+def load_local_route_receipt(path: Path, *, lane_id: str) -> tuple[dict[str, Any], str]:
+    """Read and validate the source-owned receipt from a non-checker lane."""
+    try:
+        route = load_json(path)
+        if not isinstance(route, dict):
+            raise ValueError("route receipt must be an object")
+        receipt = compact_route_receipt({"route_evidence": route}, lane_id=lane_id)
+        if not local_route_receipt_valid(receipt):
+            return receipt, "unverified local route"
+        return receipt, ""
+    except (OSError, TypeError, ValueError) as exc:
+        return compact_route_receipt(None, lane_id=lane_id), f"{type(exc).__name__}: {exc}"
+
+
 def route_receipt_pages_cover_plan(
     route_receipts: list[dict[str, Any]],
     expected_page_receipts: list[dict[str, Any]],
@@ -5412,15 +5425,25 @@ def compact_lane_result_for_grumpy(lane: dict[str, Any], include_stderr_preview:
         "decision": str(lane.get("decision") or ""),
         "blocking_findings": int(lane.get("blocking_findings") or 0),
     }
-    route_evidence = lane.get("route_evidence")
-    if isinstance(route_evidence, dict):
-        compact["route_evidence"] = compact_route_receipt(
-            {"route_evidence": route_evidence},
-            lane_id=str(lane.get("lane_id") or ""),
-        )
     route_receipts = lane.get("route_receipts")
     if isinstance(route_receipts, list):
         compact["route_receipts"] = deep_copy_json(route_receipts)
+    route_evidence = lane.get("route_evidence")
+    if isinstance(route_evidence, dict):
+        route_summary = compact_route_receipt(
+            {"route_evidence": route_evidence},
+            lane_id=str(lane.get("lane_id") or ""),
+        )
+        # The final route summary is often an exact subset of a retained
+        # per-dispatch receipt. Omit only that provable duplicate; every
+        # dispatch receipt and every distinct route field remains present.
+        duplicate = isinstance(route_receipts, list) and any(
+            isinstance(receipt, dict)
+            and all(receipt.get(key) == value for key, value in route_summary.items())
+            for receipt in route_receipts
+        )
+        if not duplicate:
+            compact["route_evidence"] = route_summary
     source_page_coverage = lane.get("source_page_coverage")
     if isinstance(source_page_coverage, dict):
         compact["source_page_coverage"] = deep_copy_json(source_page_coverage)
@@ -6260,10 +6283,7 @@ def pointer_only_evidence_block(
     lane_packet: dict[str, Any],
 ) -> bool:
     """Identify a result whose unresolved findings are only pointer transport."""
-    if not isinstance(result, dict) or not (
-        _verified_pointer_transport_contract(lane_packet)
-        or verified_source_page_review_scope(lane_packet) is not None
-    ):
+    if not isinstance(result, dict) or verified_source_page_review_scope(lane_packet) is None:
         return False
     merge = result.get("merge_decision")
     if not isinstance(merge, dict) or merge.get("decision") not in {"block", "insufficient_evidence"}:
@@ -6320,18 +6340,8 @@ def resolve_verified_pointer_transport_block(
     result: dict[str, Any] | None,
     lane_packet: dict[str, Any],
 ) -> bool:
-    """Keep a verified pointer-only contradiction from blocking the gate.
-
-    Reviewers may still repeat a request for inline bytes after the bounded
-    transport repair, even though the packet carries the exact verified
-    pointer required by the review contract. This is not a semantic finding.
-    Only the narrow all-pointer-visibility case is normalized; independent
-    semantic or security findings remain blocking.
-    """
-    if not isinstance(result, dict) or not (
-        _verified_pointer_transport_contract(lane_packet)
-        or verified_source_page_review_scope(lane_packet) is not None
-    ):
+    """Resolve a scope-only complaint only when actual page bytes were sent."""
+    if not isinstance(result, dict) or verified_source_page_review_scope(lane_packet) is None:
         return False
     findings = result.get("findings")
     merge = result.get("merge_decision")
@@ -6594,6 +6604,27 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def gate_prompt_contract_errors(config: dict[str, Any], documentation_prompt: Path) -> dict[str, list[str]]:
+    """Validate every selected role before source storage or reviewer dispatch."""
+    base_prompt = Path(str(config.get("base_prompt") or RUNTIME_ROOT / "prompts" / "adversarial_code_checker_prompt_v2_draft.md"))
+    paths = (
+        (base_prompt, checker_prompt_contract_defects),
+        (DEFAULT_COMPACT_LANE_PROMPT, checker_prompt_contract_defects),
+        (RUNTIME_ROOT / "prompts" / "adversarial_code_checker_large_envelope_prompt_v1.md", checker_prompt_contract_defects),
+        (DEFAULT_COMPACT_GRUMPY_PROMPT, checker_prompt_contract_defects),
+        (documentation_prompt, documentation_prompt_contract_defects),
+    )
+    errors: dict[str, list[str]] = {}
+    for path, validator in paths:
+        try:
+            defects = validator(path.read_text(encoding="utf-8", errors="replace"))
+        except OSError as exc:
+            defects = [f"cannot read selected reviewer prompt: {type(exc).__name__}: {exc}"]
+        if defects:
+            errors[str(path)] = defects
+    return errors
+
+
 def main() -> int:
     parser = build_parser()
     args = parse_inference_args(parser)
@@ -6612,6 +6643,12 @@ def main() -> int:
         require_complete_review_input(original)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
+    prompt_contract_errors = gate_prompt_contract_errors(config, args.inline_doc_prompt)
+    if prompt_contract_errors:
+        raise SystemExit(
+            "review prompt contract preflight failed before evidence writes or reviewer dispatch: "
+            + json.dumps(prompt_contract_errors, ensure_ascii=False, sort_keys=True)
+        )
 
     local_router_preflight: dict[str, Any] | None = None
     if args.inference_mode == "local":
@@ -6649,6 +6686,10 @@ def main() -> int:
         original["SOURCE_ARTIFACTS"] = source_artifacts
         original.setdefault("PROVENANCE", {})["source_delivery"] = source_delivery
     validate_source_artifact_delivery(original)
+    try:
+        effective_lane_review_chars = require_inline_grumpy_source(original, effective_lane_review_chars)
+    except ValueError as exc:
+        raise SystemExit(f"source-complete Grumpy preflight failed before evidence writes: {exc}") from exc
     original = ensure_temporary_evidence_pointer(original, effective_lane_review_chars)
     pointer = (
         original.get("PROVENANCE", {}).get("temporary_evidence_pointer")
@@ -6694,26 +6735,6 @@ def main() -> int:
     )
 
     base_prompt = Path(str(config.get("base_prompt") or "/usr/production/next-tasks/adversarial_code_checker_prompt_v2_draft.md"))
-    prompt_contract_paths = (
-        base_prompt,
-        DEFAULT_COMPACT_LANE_PROMPT,
-        RUNTIME_ROOT / "prompts" / "adversarial_code_checker_large_envelope_prompt_v1.md",
-    )
-    prompt_contract_errors = {}
-    for prompt_path in prompt_contract_paths:
-        try:
-            prompt_text = prompt_path.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            prompt_contract_errors[str(prompt_path)] = [f"cannot read selected reviewer prompt: {type(exc).__name__}: {exc}"]
-            continue
-        defects = checker_prompt_contract_defects(prompt_text)
-        if defects:
-            prompt_contract_errors[str(prompt_path)] = defects
-    if prompt_contract_errors:
-        raise SystemExit(
-            "review prompt contract preflight failed before any reviewer/router dispatch: "
-            + json.dumps(prompt_contract_errors, ensure_ascii=False, sort_keys=True)
-        )
     auto_selected_lanes = [] if args.disable_auto_superpowers else auto_select_review_lanes(config, original, args.sdlc_lanes)
     requested_lane_text = args.sdlc_lanes
     if auto_selected_lanes:
@@ -7434,6 +7455,7 @@ def main() -> int:
                 inline_doc_chunk_output = args.raw_dir / f"inline_documentation.chunk{chunk_index}.result.json"
                 inline_doc_chunk_raw = args.raw_dir / f"inline_documentation.chunk{chunk_index}.raw.txt"
                 inline_doc_chunk_stderr = args.raw_dir / f"inline_documentation.chunk{chunk_index}.stderr.txt"
+                inline_doc_chunk_route = args.raw_dir / f"inline_documentation.chunk{chunk_index}.route.json"
                 write_json(inline_doc_input, inline_doc_packet)
                 inline_doc_cmd = [
                     str(args.checker),
@@ -7443,6 +7465,8 @@ def main() -> int:
                     str(inline_doc_chunk_output),
                     "--raw-output",
                     str(inline_doc_chunk_raw),
+                    "--route-receipt-output",
+                    str(inline_doc_chunk_route),
                     "--prompt-file",
                     str(args.inline_doc_prompt),
                     "--schema-file",
@@ -7456,6 +7480,7 @@ def main() -> int:
                 ]
                 inline_doc_chunk_output.unlink(missing_ok=True)
                 inline_doc_chunk_raw.unlink(missing_ok=True)
+                inline_doc_chunk_route.unlink(missing_ok=True)
                 inline_doc_proc = subprocess.run(inline_doc_cmd + child_mode_args(args), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
                 inline_doc_chunk_stderr.write_text(inline_doc_proc.stderr, encoding="utf-8")
                 inline_doc_exit_code = max(inline_doc_exit_code, inline_doc_proc.returncode)
@@ -7466,6 +7491,11 @@ def main() -> int:
                 chunk_result = None
                 if inline_doc_proc.returncode == 0:
                     chunk_result, chunk_parse_error = load_json_or_error(inline_doc_chunk_output, documentation=True)
+                route_receipt, route_error = load_local_route_receipt(
+                    inline_doc_chunk_route, lane_id="inline_documentation"
+                )
+                if route_error:
+                    inline_doc_exit_code = max(inline_doc_exit_code, 1)
                 if chunk_parse_error:
                     inline_doc_parse_errors.append(chunk_parse_error)
                 if isinstance(chunk_result, dict):
@@ -7484,6 +7514,8 @@ def main() -> int:
                     "stderr_path": str(inline_doc_chunk_stderr),
                     "exit_code": inline_doc_proc.returncode,
                     "parse_error": chunk_parse_error,
+                    "route_receipt": route_receipt,
+                    "route_error": route_error,
                 })
 
             inline_doc_source_coverage = {
@@ -7500,9 +7532,14 @@ def main() -> int:
                         if isinstance(page, dict)
                     ] == list(range(len(source_pages)))
                     and len(inline_doc_chunk_results) == len(inline_doc_packets)
+                    and all(
+                        row["exit_code"] == 0 and not row["parse_error"] and not row["route_error"]
+                        for row in inline_doc_chunk_results
+                    )
                 ),
-                "status": "complete",
+                "status": "pending",
             }
+            inline_doc_source_coverage["status"] = "complete" if inline_doc_source_coverage["complete"] else "failed"
             write_json(inline_doc_output, {
                 "summary": " | ".join(inline_doc_summaries) or "inline documentation pass completed",
                 "suggested_comments": inline_doc_suggested_comments,
@@ -7523,6 +7560,8 @@ def main() -> int:
     insufficient_sdlc = any(row.get("decision") == "insufficient_evidence" for row in lane_results)
     failed_sdlc = any(row.get("status") != "ok" for row in lane_results)
     inline_doc_status = inline_documentation_status(inline_doc_packets, inline_doc_exit_code, inline_doc_parse_errors)
+    if inline_doc_packets and not inline_doc_source_coverage.get("complete"):
+        inline_doc_status = "failed"
     failed_inline_doc = inline_doc_status == "failed"
     grumpy_decision = ""
     grumpy_findings = 0
@@ -7613,6 +7652,8 @@ def main() -> int:
             "parse_error": "\n".join(inline_doc_parse_errors)[:240],
             "chunk_count": len(inline_doc_packets),
             "suggested_comment_count": len(inline_doc_suggested_comments),
+            "route_receipts": [row["route_receipt"] for row in inline_doc_chunk_results],
+            "route_errors": [row["route_error"] for row in inline_doc_chunk_results if row["route_error"]],
             "source_page_coverage": inline_doc_source_coverage,
             "summary": " | ".join(inline_doc_summaries),
         },

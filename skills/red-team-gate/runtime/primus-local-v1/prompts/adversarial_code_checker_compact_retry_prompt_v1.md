@@ -17,7 +17,7 @@ surfaced and corrected. Every reported error, warning, parser failure, evidence
 gap, test assertion gap, and residual risk is actionable; include evidence and
 a concrete fix or verification step, and require the caller to disposition it.
 Return exactly one minified JSON object matching the supplied compact schema.
-Use at most three findings and one short sentence per string. If evidence is
+Report every distinct finding using short evidence-based strings. If evidence is
 incomplete, return `insufficient_evidence`; never emit partial JSON, markdown,
 or prose outside the object.
 

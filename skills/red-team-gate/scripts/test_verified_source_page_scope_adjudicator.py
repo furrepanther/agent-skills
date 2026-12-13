@@ -80,6 +80,21 @@ def _false_absence_finding() -> dict:
     }
 
 
+def test_verified_pointer_without_page_bytes_never_clears_missing_source():
+    packet = _verified_page_packet()
+    for key in ("SOURCE_PAGES", "SOURCE_DELIVERY", "SOURCE_FILE_SAMPLES"):
+        packet.pop(key, None)
+    result = {
+        "merge_decision": {"decision": "insufficient_evidence", "reason": "source is absent"},
+        "findings": [_false_absence_finding()],
+    }
+    assert MODULE.verified_source_page_review_scope(packet) is None
+    assert MODULE.pointer_only_evidence_block(result, packet) is False
+    assert MODULE.resolve_verified_pointer_transport_block(result, packet) is False
+    assert result["findings"][0]["blocking"] is True
+    assert result["merge_decision"]["decision"] == "insufficient_evidence"
+
+
 def test_verified_sibling_page_complaint_is_nonblocking_without_repair_call():
     packet = _verified_page_packet()
     result = {

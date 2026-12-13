@@ -145,6 +145,11 @@ the owning policy and in dated observations only.
 
 ### Canonical packet and lane-coverage contract
 
+- Grumpy must itself receive the source bytes or complete changed hunks for
+  its review. SDLC page receipts and a verified storage pointer are not a
+  substitute. Until the full Grumpy page-review path exists, the runtime
+  rejects pointer-backed full-gate packets before creating evidence records;
+  source that fits a validated inline tier remains reviewable inline.
 - The review wrapper consumes the typed top-level fields `TASK`,
   `ACCEPTANCE_CRITERIA`, `DIFF_OR_FILES`, `TESTS`, `EVIDENCE`,
   `KNOWN_CONSTRAINTS`, `OUT_OF_SCOPE`, and `PROVENANCE`. Friendly aliases such as

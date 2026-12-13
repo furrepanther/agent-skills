@@ -230,6 +230,32 @@ def main() -> int:
         "file_sha256_full": digest,
         "size_bytes": len(content.encode("utf-8")),
     }
+    inline_full = {
+        "TASK": "inline source", "PROVENANCE": {},
+        "FULL_ARTIFACTS": [artifact], "SOURCE_ARTIFACTS": [artifact],
+    }
+    _, inline_delivery = module._source_artifacts_from_full_artifacts(inline_full)
+    inline_full["PROVENANCE"]["source_delivery"] = inline_delivery
+    assert module.require_inline_grumpy_source(inline_full, 12_000) > 12_000
+    try:
+        module.require_inline_grumpy_source(
+            {**inline_full, "PROVENANCE": {"require_temporary_evidence_pointer": True}}, 12_000
+        )
+    except ValueError as exc:
+        assert "Grumpy source-page delivery" in str(exc)
+    else:
+        raise AssertionError("unreviewed Grumpy pointer path was accepted")
+    too_large = {**artifact, "content": "x" * 70_000}
+    too_large["file_sha256_full"] = module._source_content_sha256(too_large["content"], too_large["path"])
+    large_packet = {"TASK": "large", "PROVENANCE": {}, "FULL_ARTIFACTS": [too_large], "SOURCE_ARTIFACTS": [too_large]}
+    _, large_delivery = module._source_artifacts_from_full_artifacts(large_packet)
+    large_packet["PROVENANCE"]["source_delivery"] = large_delivery
+    try:
+        module.require_inline_grumpy_source(large_packet, 12_000)
+    except ValueError as exc:
+        assert "Grumpy source-page delivery" in str(exc)
+    else:
+        raise AssertionError("oversized Grumpy source packet was accepted")
     packet = {
         "TASK": "large source packet",
         "ACCEPTANCE_CRITERIA": ["pointer transport is reachable"],
@@ -248,6 +274,8 @@ def main() -> int:
         "OUT_OF_SCOPE": ["deployment"],
         "PROVENANCE": {
             "require_temporary_evidence_pointer": True,
+            "provenance_verified": True,
+            "complete_packet": True,
             "artifact_refs": [artifact["path"]],
         },
         "FULL_ARTIFACTS": [artifact],

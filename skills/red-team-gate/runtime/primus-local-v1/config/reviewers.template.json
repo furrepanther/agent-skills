@@ -74,7 +74,6 @@
       "source_agent_path": "{{RUNTIME_ROOT}}/profiles/code-quality-reviewer-prompt.md",
       "profile_instruction": "Act as a Superpowers style reviewer check for code quality, maintainability, and structural clarity.",
       "evidence_poll_s": 2.0,
-      "max_review_chars": 12000,
       "max_profile_chars": 2500,
       "allow_cloud_fallback_on_local_unavailable": false,
       "max_tokens": 8192

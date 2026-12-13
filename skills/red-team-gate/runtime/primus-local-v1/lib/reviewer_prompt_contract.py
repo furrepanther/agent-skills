@@ -33,3 +33,14 @@ def checker_prompt_contract_defects(prompt: str) -> list[str]:
         if phrase in normalized
     )
     return defects
+
+
+def documentation_prompt_contract_defects(prompt: str) -> list[str]:
+    """Validate the distinct inline-documentation response contract."""
+    normalized = " ".join(str(prompt).casefold().replace("`", "").split())
+    markers = ("summary", "suggested_comments", "style_notes", "confidence", "location", "comment_text")
+    return [
+        f"missing required documentation output-contract marker {marker!r}"
+        for marker in markers
+        if marker not in normalized
+    ]

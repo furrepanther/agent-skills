@@ -10,6 +10,7 @@ final result against the draft checker schema.
 from __future__ import annotations
 
 import argparse
+import ast
 from primus_inference_mode import (
     CANONICAL_LOCAL_MODEL,
     add_inference_mode,
@@ -17,7 +18,7 @@ from primus_inference_mode import (
     parse_inference_args,
     validate_local_model_alias,
 )
-from reviewer_prompt_contract import checker_prompt_contract_defects
+from reviewer_prompt_contract import checker_prompt_contract_defects, documentation_prompt_contract_defects
 from source_page_contract import (
     MAX_SAFE_LOCAL_REVIEW_REQUEST_BYTES,
     SOURCE_REVIEW_PAGE_MAX_BYTES,
@@ -32,6 +33,7 @@ import queue
 import re
 import sys
 import threading
+import textwrap
 import time
 import urllib.error
 import urllib.parse
@@ -54,6 +56,8 @@ DEFAULT_SCHEMA = RUNTIME_ROOT / "schemas" / "adversarial_code_checker_result_sch
 DEFAULT_COMPACT_REQUEST_PROMPT = RUNTIME_ROOT / "prompts" / "adversarial_code_checker_compact_retry_prompt_v1.md"
 DEFAULT_LARGE_ENVELOPE_PROMPT = RUNTIME_ROOT / "prompts" / "adversarial_code_checker_large_envelope_prompt_v1.md"
 DEFAULT_COMPACT_REQUEST_SCHEMA = RUNTIME_ROOT / "schemas" / "adversarial_code_checker_compact_retry_schema_v1.json"
+DEFAULT_DOCUMENTATION_SCHEMA = RUNTIME_ROOT / "schemas" / "inline_code_documenter_result_schema_v0_1.json"
+DEFAULT_GRUMPY_RESPONSE_SCHEMA = RUNTIME_ROOT / "schemas" / "grumpy_compact_response_schema_v1.json"
 DEFAULT_MAX_PACKET_BYTES = 65536
 DEFAULT_MAX_REVIEW_CHARS = 12000
 HARD_MAX_REVIEW_CHARS = 56000
@@ -463,7 +467,7 @@ def normalize_input(raw: dict[str, Any], source_path: Path) -> dict[str, Any]:
     }
     if "SOURCE_ARTIFACTS" in raw or "source_artifacts" in raw:
         normalized["SOURCE_ARTIFACTS"] = get("SOURCE_ARTIFACTS", "source_artifacts")
-    for key in ("SOURCE_PAGES", "SOURCE_FILE_SAMPLES", "SOURCE_DELIVERY", "GATE_EXECUTION_EVIDENCE"):
+    for key in ("SOURCE_PAGES", "SOURCE_FILE_SAMPLES", "SOURCE_DELIVERY", "GATE_EXECUTION_EVIDENCE", "SDLC_REVIEW_EVIDENCE"):
         if key in raw:
             normalized[key] = raw[key]
     return normalized
@@ -605,15 +609,15 @@ missing or inconsistent."""
 
 
 class LocalReviewRequestEnvelopeTooLarge(RuntimeError):
-    def __init__(self, full_request_bytes: int, compact_request_bytes: int) -> None:
+    def __init__(self, full_request_bytes: int, compact_request_bytes: int, reason: str = "") -> None:
         self.full_request_bytes = full_request_bytes
         self.compact_request_bytes = compact_request_bytes
-        super().__init__(
+        super().__init__(reason or (
             "local review request remains above the safe router envelope after "
             f"lossless compaction: full={full_request_bytes} bytes, "
             f"compact={compact_request_bytes} bytes, "
             f"limit={MAX_SAFE_LOCAL_REVIEW_REQUEST_BYTES} bytes"
-        )
+        ))
 
 
 def _reviewer_lane_summary(prompt: str) -> str:
@@ -659,6 +663,13 @@ def prepare_local_checker_request(
     if len(full_body) <= MAX_SAFE_LOCAL_REVIEW_REQUEST_BYTES:
         return full_payload, full_body, "full", len(full_body)
 
+    # The checker compact prompt and schema are not equivalent to Grumpy's or
+    # the documentation pass's contracts. Never silently substitute them.
+    if response_schema not in (load_json(DEFAULT_SCHEMA), load_json(DEFAULT_COMPACT_REQUEST_SCHEMA)):
+        raise LocalReviewRequestEnvelopeTooLarge(
+            len(full_body), len(full_body),
+            "role-specific review request exceeds the router envelope; schema-changing compaction refused",
+        )
     compact_schema = load_json(DEFAULT_COMPACT_REQUEST_SCHEMA)
     compact_prompt = _compact_large_request_prompt(prompt, packet)
     compact_payload = build_checker_payload(
@@ -2126,6 +2137,49 @@ def apply_deterministic_finding_guards(findings: list[dict[str, Any]], packet: d
     return guarded, notes
 
 
+def _swallowed_exception_returns_success(value: Any) -> bool:
+    """Require an actual Python control-flow pattern, not unrelated keywords."""
+    def success_return(node: ast.AST) -> bool:
+        if not isinstance(node, ast.Return) or not isinstance(node.value, ast.Dict):
+            return False
+        return any(
+            isinstance(key, ast.Constant) and key.value == "ok"
+            and isinstance(item, ast.Constant) and item.value is True
+            for key, item in zip(node.value.keys, node.value.values)
+        )
+
+    for _path, source in iter_string_leaves(value, "DIFF_OR_FILES"):
+        chunks: list[list[str]] = [[]]
+        for line in source.splitlines():
+            if line.startswith(("diff --git ", "@@ ")):
+                chunks.append([])
+            elif line.startswith(("+++", "---", "index ")):
+                continue
+            elif line.startswith("-"):
+                continue
+            else:
+                chunks[-1].append(line[1:] if line.startswith(("+", " ")) else line)
+        for chunk in chunks:
+            try:
+                tree = ast.parse(textwrap.dedent("\n".join(chunk)))
+            except (SyntaxError, ValueError):
+                continue
+            for node in ast.walk(tree):
+                for _field, suite in ast.iter_fields(node):
+                    if not isinstance(suite, list):
+                        continue
+                    for index, statement in enumerate(suite[:-1]):
+                        if not isinstance(statement, ast.Try) or not success_return(suite[index + 1]):
+                            continue
+                        for handler in statement.handlers:
+                            catches_exception = handler.type is None or (
+                                isinstance(handler.type, ast.Name) and handler.type.id in {"Exception", "BaseException"}
+                            )
+                            if catches_exception and len(handler.body) == 1 and isinstance(handler.body[0], ast.Pass):
+                                return True
+    return False
+
+
 def append_deterministic_policy_findings(findings: list[dict[str, Any]], packet: dict[str, Any]) -> list[dict[str, Any]]:
     """Add objective, packet-derived findings for recurring checker misses."""
     text = "\n".join(
@@ -2280,11 +2334,7 @@ def append_deterministic_policy_findings(findings: list[dict[str, Any]], packet:
             "Await the network send and propagate or return failures.",
         )
 
-    swallowed_success = (
-        "except exception" in diff_lower
-        and "pass" in diff_lower
-        and ("'ok': true" in diff_lower or '"ok": true' in diff_lower)
-    )
+    swallowed_success = _swallowed_exception_returns_success(packet.get("DIFF_OR_FILES", ""))
     if swallowed_success:
         add(
             "Critical",
@@ -2295,9 +2345,9 @@ def append_deterministic_policy_findings(findings: list[dict[str, Any]], packet:
 
     severity_rank = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3}
     findings.sort(key=lambda f: (not bool(f.get("blocking")), severity_rank.get(str(f.get("severity")), 4)))
-    for i, finding in enumerate(findings[:3], 1):
+    for i, finding in enumerate(findings, 1):
         finding["id"] = f"F{i}"
-    return findings[:3]
+    return findings
 
 
 def apply_policy_gates(result: dict[str, Any], packet: dict[str, Any], finish_reason: str) -> None:
@@ -2772,6 +2822,7 @@ def main() -> int:
     parser.add_argument("--input", required=True, type=Path, help="JSON review packet")
     parser.add_argument("--output", type=Path, help="write validated checker result JSON")
     parser.add_argument("--raw-output", type=Path, help="write raw model content for debugging")
+    parser.add_argument("--route-receipt-output", type=Path, help="write source-owned route evidence separately")
     parser.add_argument("--prompt-file", type=Path, default=DEFAULT_PROMPT)
     parser.add_argument("--schema-file", type=Path, default=DEFAULT_SCHEMA)
     parser.add_argument(
@@ -2828,20 +2879,23 @@ def main() -> int:
     prompt = runtime_prompt_from_doc(args.prompt_file.read_text(encoding="utf-8", errors="replace"))
     schema = load_json(args.schema_file)
     response_schema = load_json(args.response_schema_file) if args.response_schema_file else schema
-    prompt_contract_inputs = {
-        str(args.prompt_file): prompt,
-        str(DEFAULT_LARGE_ENVELOPE_PROMPT): runtime_prompt_from_doc(
-            DEFAULT_LARGE_ENVELOPE_PROMPT.read_text(encoding="utf-8", errors="replace")
-        ),
-        str(DEFAULT_COMPACT_REQUEST_PROMPT): runtime_prompt_from_doc(
-            DEFAULT_COMPACT_REQUEST_PROMPT.read_text(encoding="utf-8", errors="replace")
-        ),
-    }
-    prompt_contract_defects_by_source = {
-        source: defects
-        for source, prompt_text in prompt_contract_inputs.items()
-        if (defects := checker_prompt_contract_defects(prompt_text))
-    }
+    documentation_response = (
+        not args.response_schema_file
+        and schema == load_json(DEFAULT_DOCUMENTATION_SCHEMA)
+    )
+    selected_contract = (
+        documentation_prompt_contract_defects if documentation_response
+        else checker_prompt_contract_defects
+    )
+    prompt_contract_defects_by_source = {}
+    selected_defects = selected_contract(prompt)
+    if selected_defects:
+        prompt_contract_defects_by_source[str(args.prompt_file)] = selected_defects
+    for fallback_prompt in (DEFAULT_LARGE_ENVELOPE_PROMPT, DEFAULT_COMPACT_REQUEST_PROMPT):
+        fallback_text = runtime_prompt_from_doc(fallback_prompt.read_text(encoding="utf-8", errors="replace"))
+        defects = checker_prompt_contract_defects(fallback_text)
+        if defects:
+            prompt_contract_defects_by_source[str(fallback_prompt)] = defects
     if prompt_contract_defects_by_source:
         error_report = {
             "status": "invalid_reviewer_prompt_contract",
@@ -3127,6 +3181,12 @@ def main() -> int:
         or route.get("timed_out")
         or not route.get("route_evidence_verified")
     )
+    if args.route_receipt_output:
+        args.route_receipt_output.parent.mkdir(parents=True, exist_ok=True)
+        args.route_receipt_output.write_text(
+            json.dumps(route, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
     if args.response_schema_file:
         response_validator = jsonschema.Draft202012Validator(response_schema)
         response_errors = sorted(response_validator.iter_errors(result), key=lambda e: list(e.path))
