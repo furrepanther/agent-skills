@@ -7402,24 +7402,26 @@ def final_exit_code(final_decision: str, grumpy_returncode: int, failed_sdlc: bo
     return 0
 
 
-def summarize_grumpy_final_result(
-    result: Any, *, transport_resolution_verified: bool = False,
+def summarize_reviewer_result(
+    result: Any, *, reviewer_label: str, transport_resolution_verified: bool = False,
 ) -> tuple[str, int, str]:
     """Reject incomplete or contradictory child output at the parent boundary."""
     if not isinstance(result, dict):
-        return "", 0, "Grumpy result is not an object"
+        return "", 0, f"{reviewer_label} result is not an object"
     merge = result.get("merge_decision")
     decision = merge.get("decision") if isinstance(merge, dict) else None
     if not isinstance(decision, str) or decision not in {"block", "insufficient_evidence", "no_blocking_defect_found"}:
-        return "", 0, "Grumpy result has a missing or invalid decision"
+        return "", 0, f"{reviewer_label} result has a missing or invalid decision"
     findings = result.get("findings")
     gaps = result.get("test_assertion_gaps")
     risks = result.get("residual_risks")
+    injections = result.get("prompt_injection_attempts", [])
     if (
         not isinstance(findings, list) or not isinstance(gaps, list) or not isinstance(risks, list)
+        or not isinstance(injections, list)
         or any(not isinstance(item, dict) or type(item.get("blocking")) is not bool for item in findings)
     ):
-        return "", 0, "Grumpy findings, gaps, or risks are missing or invalid"
+        return "", 0, f"{reviewer_label} findings, gaps, risks, or injection observations are missing or invalid"
     blocking = sum(item["blocking"] for item in findings)
     if blocking:
         return "block", blocking, ""
@@ -7428,27 +7430,43 @@ def summarize_grumpy_final_result(
         and all(item.get("disposition") in {"verified_pointer_transport", "verified_source_page_scope"}
                 for item in findings)
     )
-    if decision == "no_blocking_defect_found" and (gaps or risks or (findings and not resolved_transport_only)):
+    if decision == "no_blocking_defect_found" and (
+        gaps or risks or injections or (findings and not resolved_transport_only)
+    ):
         return "insufficient_evidence", 0, ""
     return decision, 0, ""
 
 
-def grumpy_result_matches_final_route(result: Any, receipt: Any) -> bool:
-    """Bind the accepted child result to the last verified inline dispatch."""
+def summarize_grumpy_final_result(
+    result: Any, *, transport_resolution_verified: bool = False,
+) -> tuple[str, int, str]:
+    return summarize_reviewer_result(
+        result, reviewer_label="Grumpy", transport_resolution_verified=transport_resolution_verified,
+    )
+
+
+def reviewer_result_matches_final_route(
+    result: Any, receipt: Any, *, lane_id: str, source_page: dict[str, Any] | None,
+) -> bool:
+    """Bind the accepted child result to its final page and route receipt."""
     if not isinstance(result, dict) or not isinstance(receipt, dict):
         return False
     route = result.get("route_evidence")
     if not isinstance(route, dict):
         return False
     try:
-        result_receipt = compact_route_receipt({"route_evidence": route}, lane_id="grumpy_final")
-        result_receipt["source_page"] = source_page_receipt(None)
+        result_receipt = compact_route_receipt({"route_evidence": route}, lane_id=lane_id)
+        result_receipt["source_page"] = source_page_receipt(source_page)
         return (
             local_route_receipt_valid(result_receipt)
             and result_receipt == {key: value for key, value in receipt.items() if key != "dispatch_attempt"}
         )
     except (KeyError, TypeError, ValueError):
         return False
+
+
+def grumpy_result_matches_final_route(result: Any, receipt: Any) -> bool:
+    return reviewer_result_matches_final_route(result, receipt, lane_id="grumpy_final", source_page=None)
 
 
 def inline_documentation_status(
@@ -7727,7 +7745,7 @@ def main() -> int:
         ),
     )
 
-    base_prompt = Path(str(config.get("base_prompt") or "/usr/production/next-tasks/adversarial_code_checker_prompt_v2_draft.md"))
+    base_prompt = Path(str(config.get("base_prompt") or RUNTIME_ROOT / "prompts" / "adversarial_code_checker_prompt_v2_draft.md"))
     auto_selected_lanes = [] if args.disable_auto_superpowers else auto_select_review_lanes(config, original, args.sdlc_lanes)
     requested_lane_text = args.sdlc_lanes
     if auto_selected_lanes:
@@ -7903,7 +7921,9 @@ def main() -> int:
                     if proc.returncode != 0:
                         return None, ""
                     parsed, error = load_json_or_error(output_path)
-                    return parsed if isinstance(parsed, dict) else None, error
+                    if not isinstance(parsed, dict):
+                        return None, error or "reviewer result is not an object"
+                    return parsed, error
 
                 result, parse_error = parse_lane_output(lane_output)
                 current_lane_packet = lane_packet
@@ -8031,7 +8051,8 @@ def main() -> int:
                         repair_blocker = (
                             f"targeted repair attempts exhausted: {remaining_repair_reason}"
                         )
-                if resolve_verified_pointer_transport_block(result, current_lane_packet):
+                lane_transport_resolution_verified = resolve_verified_pointer_transport_block(result, current_lane_packet)
+                if lane_transport_resolution_verified:
                     resolved_merge = (
                         result.get("merge_decision")
                         if isinstance(result, dict)
@@ -8047,6 +8068,15 @@ def main() -> int:
                         "action": "accepted verified pointer transport; retained any independent findings as blocking",
                         "status": "resolved",
                     })
+                chunk_decision = ""
+                chunk_blocking_findings = 0
+                if proc.returncode == 0 and not parse_error:
+                    chunk_decision, chunk_blocking_findings, validation_error = summarize_reviewer_result(
+                        result, reviewer_label=f"lane {lane_id}",
+                        transport_resolution_verified=lane_transport_resolution_verified,
+                    )
+                    if validation_error:
+                        parse_error = validation_error
                 merge = result.get("merge_decision") if isinstance(result, dict) and isinstance(result.get("merge_decision"), dict) else {}
                 findings = result.get("findings") if isinstance(result, dict) and isinstance(result.get("findings"), list) else []
                 findings_summary = summarize_findings(findings)
@@ -8066,6 +8096,18 @@ def main() -> int:
                         chunk_summaries.append(
                             f"- High @ local route evidence: {route_error} | fix: obtain and validate the per-call router receipt"
                         )
+                if proc.returncode == 0 and not parse_error and (
+                    not chunk_route_receipts
+                    or not reviewer_result_matches_final_route(
+                        result, chunk_route_receipts[-1], lane_id=lane_id, source_page=source_page,
+                    )
+                ):
+                    lane_failed = True
+                    route_error = f"lane {lane_id} chunk {chunk_index} result does not match its final route receipt"
+                    route_receipt_errors.append(route_error)
+                    chunk_summaries.append(
+                        f"- High @ local route evidence: {route_error} | fix: bind the accepted result to its dispatch"
+                    )
                 if isinstance(result, dict):
                     reviewer_findings.append(reviewer_evidence_for_chunk(result, chunk_index, page_identity))
                 chunk_results_for_evidence.append({
@@ -8077,7 +8119,8 @@ def main() -> int:
                     "result_paths": [path for path in chunk_output_paths if Path(path).exists()],
                     "raw_paths": chunk_raw_paths,
                     "stderr_paths": chunk_stderr_paths,
-                    "decision": str(merge.get("decision") or ""),
+                    "decision": chunk_decision,
+                    "reviewer_decision": str(merge.get("decision") or ""),
                     "findings": deep_copy_json(findings),
                     "parse_error": parse_error,
                     "retry_note": retry_note,
@@ -8104,8 +8147,7 @@ def main() -> int:
                 worst_exit_code = max(worst_exit_code, proc.returncode)
                 if proc.returncode != 0 or parse_error:
                     lane_failed = True
-                lane_blocking_findings += sum(1 for item in findings if isinstance(item, dict) and item.get("blocking"))
-                chunk_decision = str(merge.get("decision") or "")
+                lane_blocking_findings += chunk_blocking_findings
                 if chunk_decision == "block":
                     lane_decision = "block"
                 elif chunk_decision == "insufficient_evidence" and lane_decision != "block":
@@ -8162,6 +8204,8 @@ def main() -> int:
                 chunk_summaries.append(
                     "- High @ source-page coverage: source-page identity does not align with every dispatched request | fix: rebuild the complete ordered page and route-receipt ledger"
                 )
+            if lane_failed and lane_decision != "block":
+                lane_decision = "insufficient_evidence"
             lane_results.append({
                 "lane_id": lane_id,
                 "dimension": str(lane.get("dimension") or ""),
