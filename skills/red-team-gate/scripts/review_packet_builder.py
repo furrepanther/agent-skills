@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 
-BUILDER_VERSION = "red-team-gate-packet-builder-v3"
+BUILDER_VERSION = "red-team-gate-packet-builder-v4"
 DEFAULT_WIRE_LIMIT = 16384
 DEFAULT_STORAGE_LIMIT = 120000
 REQUIRED_FIELDS = (
@@ -675,9 +675,9 @@ def build_packet(
                 "promotion_decision": "no_claim" if unknown_present or no_claim_requested else "pending_review",
                 "no_claim": unknown_present or no_claim_requested,
                 "pointer_cleanup_applicability": (
-                    "not_applicable_to_skill_only_change"
-                    if no_claim_requested
-                    else "required_before_promotion"
+                    "required_before_promotion"
+                    if pointer_required or cleanup_verified or provenance.get("temporary_evidence_pointer") is not None
+                    else "pending_storage_decision"
                 ),
                 "criterion_ids": criteria,
             },

@@ -33,9 +33,39 @@ class PacketBuilderTests(unittest.TestCase):
         )
         self.assertEqual(
             provenance["gate_state"]["pointer_cleanup_applicability"],
-            "not_applicable_to_skill_only_change",
+            "pending_storage_decision",
         )
         self.assertFalse(provenance["cleanup_verified"])
+
+    def test_no_claim_does_not_exempt_required_pointer_cleanup(self) -> None:
+        draft = sample_draft()
+        content = "def semantic_recovery():\n    return True\n"
+        draft["DIFF_OR_FILES"] = [{"path": "runtime.py", "diff": "+" + content}]
+        draft["PROVENANCE"]["artifact_refs"] = ["runtime.py"]
+        draft["PROVENANCE"]["repo_or_scope"] = "memory-fabric-runtime"
+        draft["PROVENANCE"]["promotion_intent"] = "no_claim"
+        draft["FULL_ARTIFACTS"] = [{
+            "path": "runtime.py",
+            "content": content,
+            "file_sha256_full": hashlib.sha256(content.encode()).hexdigest(),
+            "size_bytes": len(content.encode()),
+        }]
+        packet = build_packet(draft)
+        provenance = packet["PROVENANCE"]
+        self.assertTrue(provenance["pointer_required"])
+        self.assertTrue(provenance["gate_state"]["no_claim"])
+        self.assertEqual(provenance["gate_state"]["pointer_cleanup_applicability"], "required_before_promotion")
+        self.assertFalse(provenance["cleanup_verified"])
+
+    def test_existing_pointer_is_not_exempt_even_if_inline_source_fits(self) -> None:
+        draft = sample_draft()
+        draft["PROVENANCE"]["promotion_intent"] = "no_claim"
+        draft["PROVENANCE"]["temporary_evidence_pointer"] = {"memory_id": "temporary-record"}
+        packet = build_packet(draft)
+        provenance = packet["PROVENANCE"]
+        self.assertFalse(provenance["pointer_verified"])
+        self.assertFalse(provenance["cleanup_verified"])
+        self.assertEqual(provenance["gate_state"]["pointer_cleanup_applicability"], "required_before_promotion")
 
     def test_valid_cleanup_proof_sets_builder_attestation(self) -> None:
         draft = sample_draft()
@@ -57,6 +87,7 @@ class PacketBuilderTests(unittest.TestCase):
         }
         packet = build_packet(draft)
         self.assertTrue(packet["PROVENANCE"]["cleanup_verified"])
+        self.assertEqual(packet["PROVENANCE"]["gate_state"]["pointer_cleanup_applicability"], "required_before_promotion")
 
     def test_cleanup_proof_requires_reviewable_receipt_and_guards(self) -> None:
         draft = sample_draft()

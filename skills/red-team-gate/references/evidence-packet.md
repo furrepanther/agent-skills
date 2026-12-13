@@ -33,6 +33,9 @@ Keep one machine-readable packet with:
   positive record/byte caps, passing active-pointer/post-delete checks, and a
   zero-entry recursive-tree check.
   The builder derives `cleanup_verified`; callers may not forge that flag.
+  A `no_claim` packet is not exempt from cleanup when it requires a pointer.
+  If storage has not yet been selected, cleanup applicability remains pending;
+  later pointer creation requires exact cleanup and verified absence.
 
 ## Construction barrier
 
