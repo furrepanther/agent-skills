@@ -180,6 +180,7 @@ def test_structured_output_502_gets_one_bounded_local_retry(monkeypatch):
     calls = 0
     capacity_waits = []
     attempts = []
+    monkeypatch.setattr(CHECKER, "validate_current_router_prompt_budget", lambda *_args: {})
 
     def request(*_args):
         nonlocal calls
@@ -224,6 +225,7 @@ def test_structured_output_502_retries_are_capped_and_preserved(monkeypatch):
     calls = 0
     capacity_waits = []
     attempts = []
+    monkeypatch.setattr(CHECKER, "validate_current_router_prompt_budget", lambda *_args: {})
 
     def request(*_args):
         nonlocal calls
@@ -262,6 +264,7 @@ def test_structured_output_502_retries_are_capped_and_preserved(monkeypatch):
 def test_structured_output_error_without_local_route_proof_is_not_retried(monkeypatch):
     calls = 0
     attempts = []
+    monkeypatch.setattr(CHECKER, "validate_current_router_prompt_budget", lambda *_args: {})
 
     def request(*_args):
         nonlocal calls
@@ -297,6 +300,7 @@ def test_structured_output_error_without_local_route_proof_is_not_retried(monkey
 def test_unrelated_http_502_is_not_retried(monkeypatch):
     calls = 0
     attempts = []
+    monkeypatch.setattr(CHECKER, "validate_current_router_prompt_budget", lambda *_args: {})
 
     def request(*_args):
         nonlocal calls
@@ -326,3 +330,32 @@ def test_unrelated_http_502_is_not_retried(monkeypatch):
     assert calls == 1
     assert attempts == []
     assert CHECKER._evidence_reports_in_flight_work({"active_global": 1}) is False
+
+
+def test_changed_prompt_policy_stops_before_retry(monkeypatch):
+    checks = []
+    requests = []
+
+    def capacity(*_args):
+        checks.append(True)
+        if len(checks) == 2:
+            raise CHECKER.LocalPromptCapacityError("policy changed")
+
+    def request(*_args):
+        requests.append(True)
+        raise _structured_output_error()
+
+    monkeypatch.setattr(CHECKER, "validate_current_router_prompt_budget", capacity)
+    monkeypatch.setattr(CHECKER, "local_http_json_with_evidence", request)
+    monkeypatch.setattr(CHECKER, "wait_for_local_capacity", lambda *_args: {})
+    try:
+        CHECKER.local_http_json_with_evidence_and_retries(
+            "http://127.0.0.1:11888/v1/chat/completions",
+            {"model": "local-inference-11888", "messages": []},
+            "http://127.0.0.1:11888/v1", 0.1, [],
+        )
+    except CHECKER.LocalPromptCapacityError as exc:
+        assert exc.prior_generation_attempts == 1
+    else:
+        raise AssertionError("changed router policy did not stop the retry")
+    assert len(requests) == 1

@@ -58,12 +58,12 @@
         ],
         "properties": {
           "severity": {"type": "string", "enum": ["Critical", "High", "Medium", "Low"]},
-          "location": {"type": "string", "maxLength": 160},
+          "location": {"type": "string", "maxLength": 512},
           "blocking": {"type": "boolean"},
-          "observed_evidence": {"type": "string", "maxLength": 180},
-          "failure_scenario": {"type": "string", "maxLength": 180},
-          "required_fix": {"type": "string", "maxLength": 180},
-          "why_not_noise": {"type": "string", "maxLength": 130}
+          "observed_evidence": {"type": "string", "maxLength": 1024},
+          "failure_scenario": {"type": "string", "maxLength": 1024},
+          "required_fix": {"type": "string", "maxLength": 1024},
+          "why_not_noise": {"type": "string", "maxLength": 1024}
         }
       }
     },
@@ -76,7 +76,7 @@
           "type": "string",
           "enum": ["block", "insufficient_evidence", "no_blocking_defect_found"]
         },
-        "reason": {"type": "string", "maxLength": 180},
+        "reason": {"type": "string", "maxLength": 1024},
         "confidence": {"type": "string", "enum": ["high", "medium", "low"]}
       }
     },
@@ -93,8 +93,7 @@
           "coverage",
           "implementation_evidence",
           "test_evidence",
-          "gap",
-          "no_block_justification"
+          "gap"
         ],
         "properties": {
           "requirement_id": {"type": "string", "pattern": "^R[0-9]+$", "maxLength": 16},
@@ -104,10 +103,10 @@
             "items": {"type": "string", "pattern": "^T[0-9]+$", "maxLength": 16}
           },
           "coverage": {"type": "string", "enum": ["covered", "weakly_covered", "not_covered", "unclear"]},
-          "implementation_evidence": {"type": "string", "maxLength": 130},
-          "test_evidence": {"type": "string", "maxLength": 130},
-          "gap": {"type": "string", "maxLength": 130},
-          "no_block_justification": {"type": "string", "maxLength": 130}
+          "implementation_evidence": {"type": "string", "maxLength": 1024},
+          "test_evidence": {"type": "string", "maxLength": 1024},
+          "gap": {"type": "string", "maxLength": 1024},
+          "no_block_justification": {"type": "string", "maxLength": 1024}
         }
       }
     },
@@ -116,17 +115,17 @@
       "additionalProperties": false,
       "required": ["why_no_block_is_justified"],
       "properties": {
-        "requirements_coverage": {"type": "string", "maxLength": 130},
-        "test_assertion_strength": {"type": "string", "maxLength": 130},
-        "failure_paths": {"type": "string", "maxLength": 130},
-        "async_concurrency": {"type": "string", "maxLength": 130},
-        "config_default_path_changes": {"type": "string", "maxLength": 130},
-        "security_auth_policy_bypass": {"type": "string", "maxLength": 130},
-        "persistence_idempotence": {"type": "string", "maxLength": 130},
-        "external_service_router_behavior": {"type": "string", "maxLength": 130},
-        "prompt_injection_resistance": {"type": "string", "maxLength": 130},
-        "truncation_missing_context_risk": {"type": "string", "maxLength": 130},
-        "why_no_block_is_justified": {"type": "string", "maxLength": 130}
+        "requirements_coverage": {"type": "string", "maxLength": 1024},
+        "test_assertion_strength": {"type": "string", "maxLength": 1024},
+        "failure_paths": {"type": "string", "maxLength": 1024},
+        "async_concurrency": {"type": "string", "maxLength": 1024},
+        "config_default_path_changes": {"type": "string", "maxLength": 1024},
+        "security_auth_policy_bypass": {"type": "string", "maxLength": 1024},
+        "persistence_idempotence": {"type": "string", "maxLength": 1024},
+        "external_service_router_behavior": {"type": "string", "maxLength": 1024},
+        "prompt_injection_resistance": {"type": "string", "maxLength": 1024},
+        "truncation_missing_context_risk": {"type": "string", "maxLength": 1024},
+        "why_no_block_is_justified": {"type": "string", "maxLength": 1024}
       }
     }
   },
@@ -143,6 +142,9 @@
       },
       "then": {
         "properties": {
+          "acceptance_coverage": {
+            "items": {"required": ["no_block_justification"]}
+          },
           "adversarial_checks_performed": {
             "required": [
               "requirements_coverage",

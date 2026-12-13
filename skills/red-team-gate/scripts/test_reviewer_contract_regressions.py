@@ -41,6 +41,22 @@ def main() -> int:
         "adversarial_checks_performed": {key: "checked" for key in checker.REQUIRED_ADVERSARIAL_CHECK_KEYS},
     }
     jsonschema.Draft202012Validator(schema).validate(sample)
+    # A detailed, bounded explanation must survive intact instead of being
+    # rejected solely because it exceeds the former 130-character limit.
+    detailed = json.loads(json.dumps(sample))
+    detailed["acceptance_coverage"][0]["implementation_evidence"] = "e" * 180
+    jsonschema.Draft202012Validator(schema).validate(detailed)
+    detailed["acceptance_coverage"][0]["implementation_evidence"] = "e" * 1025
+    assert list(jsonschema.Draft202012Validator(schema).iter_errors(detailed))
+
+    # An insufficient-evidence report need not justify a no-block outcome;
+    # a no-block result still must supply that justification for each item.
+    incomplete = json.loads(json.dumps(sample))
+    incomplete["merge_decision"]["decision"] = "insufficient_evidence"
+    del incomplete["acceptance_coverage"][0]["no_block_justification"]
+    jsonschema.Draft202012Validator(schema).validate(incomplete)
+    incomplete["merge_decision"]["decision"] = "no_blocking_defect_found"
+    assert list(jsonschema.Draft202012Validator(schema).iter_errors(incomplete))
     malformed = dict(sample)
     malformed.pop("requirements_extracted")
     assert list(jsonschema.Draft202012Validator(schema).iter_errors(malformed))

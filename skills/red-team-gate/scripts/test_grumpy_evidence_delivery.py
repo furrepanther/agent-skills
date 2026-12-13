@@ -98,6 +98,7 @@ def main() -> int:
     reduced = parent.compact_grumpy_lane_evidence({"lanes": [lane]})["lanes"][0]
     assert reduced["reviewer_findings"] == [observation]
     assert reduced["findings_summary_derived_from_reviewer_findings"] is True
+    assert parent.compact_grumpy_lane_evidence({"lanes": [reduced]})["lanes"][0] == reduced
     lane["findings_summary"] = summary + ["independent transport error"]
     assert not parent.findings_summary_is_redundant(lane)
     reduced = parent.compact_grumpy_lane_evidence({"lanes": [lane]})["lanes"][0]
@@ -109,8 +110,11 @@ def main() -> int:
     ]})
     for index, lane in enumerate(factored["lanes"]):
         assert factored["source_page_coverage_table"][lane["source_page_coverage_ref"]] == coverage
-        assert lane["route_receipts"] == [[receipt], [different]][index]
+        reconstructed = {**factored["route_receipt_defaults"], **lane["route_receipts"][0]}
+        assert reconstructed == [receipt, different][index]
     assert parent.compact_grumpy_lane_evidence_tight(factored) == factored
+    expanded = parent.compact_grumpy_lane_evidence(factored)
+    assert [lane["route_receipts"][0] for lane in expanded["lanes"]] == [receipt, different]
     broken = parent.deep_copy_json(factored)
     broken["lanes"][0]["source_page_coverage_ref"] = "missing"
     try:
@@ -119,6 +123,29 @@ def main() -> int:
         pass
     else:
         raise AssertionError("missing coverage reference was accepted")
+    broken = parent.deep_copy_json(factored)
+    broken["lanes"][0]["route_receipts"][0]["cloud_used"] = True
+    try:
+        parent.compact_grumpy_lane_evidence(broken)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("conflicting route receipt defaults were accepted")
+    shared = {"repair": {"attempts": 0, "final_status": "not_needed"}, "stderr_preview": "waiting"}
+    shared_factored = parent.compact_grumpy_lane_evidence_tight({"lanes": [
+        {"lane_id": "one", **shared, "route_receipts": [receipt]},
+        {"lane_id": "two", **shared, "route_receipts": [different]},
+    ]})
+    assert shared_factored["lane_shared_fields"] == shared
+    shared_expanded = parent.compact_grumpy_lane_evidence(shared_factored)
+    assert all(all(lane[key] == value for key, value in shared.items()) for lane in shared_expanded["lanes"])
+    shared_factored["lanes"][0]["repair"] = {"attempts": 1}
+    try:
+        parent.compact_grumpy_lane_evidence(shared_factored)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("conflicting shared lane fields were accepted")
     config = {"base_prompt": str(ROOT / "prompts" / "adversarial_code_checker_prompt_v2_draft.md")}
     doc_prompt = ROOT / "prompts" / "inline_code_documenter_prompt_v0_1.md"
     assert parent.gate_prompt_contract_errors(config, doc_prompt) == {}
