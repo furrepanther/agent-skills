@@ -351,6 +351,20 @@
     "route_evidence": {
       "additionalProperties": false,
       "properties": {
+        "review_request_mode": {
+          "enum": ["full", "compact_large_envelope", "inline_source_suffix", "cloud"]
+        },
+        "source_delivery": {
+          "additionalProperties": false,
+          "type": "object",
+          "required": ["transport", "sha256", "size_bytes", "complete"],
+          "properties": {
+            "transport": {"const": "inline_source_suffix"},
+            "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "size_bytes": {"type": "integer", "minimum": 1},
+            "complete": {"const": true}
+          }
+        },
         "structured_output_error_attempts": {
           "items": {
             "additionalProperties": false,

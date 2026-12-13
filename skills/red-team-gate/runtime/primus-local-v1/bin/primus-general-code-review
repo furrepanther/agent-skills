@@ -5295,6 +5295,10 @@ def compact_route_receipt(result: dict[str, Any] | None, *, lane_id: str) -> dic
     failed_attempts = route.get("structured_output_error_attempts")
     if isinstance(failed_attempts, list):
         receipt["structured_output_error_attempts"] = deep_copy_json(failed_attempts)
+    if "review_request_mode" in route:
+        receipt["review_request_mode"] = route["review_request_mode"]
+    if "source_delivery" in route:
+        receipt["source_delivery"] = deep_copy_json(route["source_delivery"])
     return receipt
 
 
@@ -5314,6 +5318,18 @@ def local_route_receipt_valid(receipt: dict[str, Any]) -> bool:
         and receipt.get("evidence_ref")
     )
     if not base_valid:
+        return False
+    if receipt.get("review_request_mode") == "inline_source_suffix" and "source_delivery" not in receipt:
+        return False
+    source_delivery = receipt.get("source_delivery")
+    if "source_delivery" in receipt and not (
+        isinstance(source_delivery, dict)
+        and source_delivery.get("transport") == "inline_source_suffix"
+        and source_delivery.get("complete") is True
+        and type(source_delivery.get("size_bytes")) is int
+        and source_delivery["size_bytes"] > 0
+        and re.fullmatch(r"[0-9a-f]{64}", str(source_delivery.get("sha256") or "")) is not None
+    ):
         return False
     failed_attempts = receipt.get("structured_output_error_attempts", [])
     if not isinstance(failed_attempts, list):
@@ -5411,11 +5427,30 @@ def merge_chunk_findings(chunk_index: int, findings_summary: list[str]) -> list[
 
 def reviewer_evidence_for_chunk(result: dict[str, Any], chunk_index: int, page_identity: dict[str, Any]) -> dict[str, Any]:
     """Preserve unresolved risks and test gaps alongside explicit findings."""
-    evidence: dict[str, Any] = {"chunk_index": chunk_index, "source_page": deep_copy_json(page_identity)}
+    evidence: dict[str, Any] = {"chunk_index": chunk_index}
+    if page_identity.get("source_page_present") is False:
+        # The full no-page receipt is already retained in the route ledger.
+        evidence["source_page_present"] = False
+    else:
+        evidence["source_page"] = deep_copy_json(page_identity)
     for key in ("merge_decision", "findings", "test_assertion_gaps", "residual_risks", "prompt_injection_attempts"):
         if key in result:
             evidence[key] = deep_copy_json(result[key])
     return evidence
+
+
+def findings_summary_is_redundant(lane: dict[str, Any]) -> bool:
+    """Omit a summary only when the full structured findings reproduce it exactly."""
+    observations = lane.get("reviewer_findings")
+    summary = lane.get("findings_summary")
+    if not isinstance(observations, list) or not isinstance(summary, list):
+        return False
+    reconstructed: list[str] = []
+    for item in observations:
+        if not isinstance(item, dict) or type(item.get("chunk_index")) is not int or not isinstance(item.get("findings"), list):
+            return False
+        reconstructed.extend(merge_chunk_findings(item["chunk_index"], summarize_findings(item["findings"])))
+    return reconstructed == summary
 
 
 def lane_coverage(lane_results: list[dict[str, Any]]) -> dict[str, Any]:
@@ -5704,6 +5739,22 @@ def compact_grumpy_lane_evidence(evidence: Any) -> dict[str, Any]:
     """Keep typed lane coverage while leaving budget for primary evidence."""
     if not isinstance(evidence, dict):
         return {"instruction": "No SDLC lane evidence supplied."}
+    evidence = deep_copy_json(evidence)
+    table = evidence.get("source_page_coverage_table")
+    if table is not None:
+        if not isinstance(table, dict) or not isinstance(evidence.get("lanes"), list):
+            raise ValueError("Grumpy source-page coverage table is invalid")
+        used: set[str] = set()
+        for lane in evidence["lanes"]:
+            if not isinstance(lane, dict) or "source_page_coverage_ref" not in lane:
+                continue
+            ref = lane.pop("source_page_coverage_ref")
+            if not isinstance(ref, str) or ref not in table or "source_page_coverage" in lane or not isinstance(table[ref], dict):
+                raise ValueError("Grumpy source-page coverage reference is invalid")
+            lane["source_page_coverage"] = deep_copy_json(table[ref])
+            used.add(ref)
+        if used != set(table):
+            raise ValueError("Grumpy source-page coverage table contains unreferenced entries")
     coverage = evidence.get("coverage")
     compact_coverage = deep_copy_json(coverage) if isinstance(coverage, dict) else {}
     compact_lanes = []
@@ -5738,7 +5789,10 @@ def compact_grumpy_lane_evidence(evidence: Any) -> dict[str, Any]:
                 compact_lane["repair"] = deep_copy_json(repair)
             findings = lane.get("findings_summary")
             if isinstance(findings, list) and findings:
-                compact_lane["findings_summary"] = deep_copy_json(findings)
+                if findings_summary_is_redundant(lane):
+                    compact_lane["findings_summary_derived_from_reviewer_findings"] = True
+                else:
+                    compact_lane["findings_summary"] = deep_copy_json(findings)
             reviewer_findings = lane.get("reviewer_findings")
             if isinstance(reviewer_findings, list) and reviewer_findings:
                 compact_lane["reviewer_findings"] = deep_copy_json(reviewer_findings)
@@ -5770,7 +5824,7 @@ def compact_grumpy_lane_evidence_tight(evidence: Any) -> dict[str, Any]:
         for key in (
             "route_evidence", "route_receipts", "source_page_coverage",
             "reviewer_findings", "findings_summary", "coverage_blocking",
-            "retry_note", "stderr_preview",
+            "retry_note", "stderr_preview", "findings_summary_derived_from_reviewer_findings",
         ):
             if key in lane:
                 tight[key] = deep_copy_json(lane[key])
@@ -5785,6 +5839,30 @@ def compact_grumpy_lane_evidence_tight(evidence: Any) -> dict[str, Any]:
             tight["repair"] = deep_copy_json(repair)
         tight_lanes.append(tight)
     compact["lanes"] = tight_lanes
+    # Identical page-coverage objects recur for inline reviews. Store each
+    # repeated value once and retain an explicit per-lane reference; route
+    # receipts and every unique coverage value remain intact.
+    coverage_counts: dict[str, int] = {}
+    for lane in tight_lanes:
+        coverage = lane.get("source_page_coverage")
+        if isinstance(coverage, dict):
+            key = json.dumps(coverage, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+            coverage_counts[key] = coverage_counts.get(key, 0) + 1
+    coverage_table: dict[str, Any] = {}
+    coverage_ids: dict[str, str] = {}
+    for lane in tight_lanes:
+        coverage = lane.get("source_page_coverage")
+        if not isinstance(coverage, dict):
+            continue
+        key = json.dumps(coverage, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+        if coverage_counts[key] > 1:
+            ref = coverage_ids.setdefault(key, f"C{len(coverage_ids) + 1}")
+            coverage_table[ref] = deep_copy_json(coverage)
+            lane["source_page_coverage_ref"] = ref
+            del lane["source_page_coverage"]
+    if coverage_table:
+        compact["source_page_coverage_table"] = coverage_table
+        compact["source_page_coverage_encoding"] = "Each lane's source_page_coverage_ref names its complete coverage object in source_page_coverage_table."
     compact["lane_ledger_compaction"] = (
         "tight: all lane identities, findings, source-page coverage, and route receipts retained"
     )
@@ -5824,7 +5902,7 @@ def fit_grumpy_packet_to_budget(packet: dict[str, Any], max_review_chars: int) -
     # receipts. Never reduce DIFF_OR_FILES to an index: Grumpy cannot review
     # source bytes that are absent from its own request.
     last_size = checker_user_content_chars(packet)
-    for compact in (compact_grumpy_lane_evidence, compact_grumpy_lane_evidence_tight):
+    for compact in (compact_grumpy_lane_evidence_tight, compact_grumpy_lane_evidence):
         candidate = deep_copy_json(packet)
         if isinstance(candidate.get("SDLC_REVIEW_EVIDENCE"), dict):
             candidate["SDLC_REVIEW_EVIDENCE"] = compact(candidate["SDLC_REVIEW_EVIDENCE"])

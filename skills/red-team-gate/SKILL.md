@@ -155,6 +155,11 @@ the owning policy and in dated observations only.
   If the source plus prior findings and route receipts cannot fit together,
   fail the preflight; do not compact away source or silently drop reviewer
   findings, unresolved test gaps, residual risks, or route receipts.
+- When JSON escaping would overflow the router envelope, the Grumpy checker
+  may send the complete inline source as an untrusted final text section with
+  an exact byte count and SHA-256. Its outbound route receipt must retain that
+  source-delivery proof. Identical page-coverage objects may be factored into
+  a typed table only when each lane retains an exact, validated reference.
 - The review wrapper consumes the typed top-level fields `TASK`,
   `ACCEPTANCE_CRITERIA`, `DIFF_OR_FILES`, `TESTS`, `EVIDENCE`,
   `KNOWN_CONSTRAINTS`, `OUT_OF_SCOPE`, and `PROVENANCE`. Friendly aliases such as

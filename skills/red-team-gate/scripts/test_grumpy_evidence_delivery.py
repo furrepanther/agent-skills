@@ -65,6 +65,16 @@ def main() -> int:
     )
     assert compact["route_receipts"] == [different]
     assert compact["route_evidence"] == summary
+    suffix_route = {**route, "review_request_mode": "inline_source_suffix", "source_delivery": {
+        "transport": "inline_source_suffix", "sha256": "a" * 64, "size_bytes": 32, "complete": True,
+    }}
+    suffix_receipt = parent.compact_route_receipt({"route_evidence": suffix_route}, lane_id="lane")
+    assert parent.local_route_receipt_valid(suffix_receipt)
+    assert suffix_receipt["source_delivery"] == suffix_route["source_delivery"]
+    assert not parent.local_route_receipt_valid({**suffix_receipt, "source_delivery": None})
+    missing_suffix_receipt = dict(suffix_receipt)
+    del missing_suffix_receipt["source_delivery"]
+    assert not parent.local_route_receipt_valid(missing_suffix_receipt)
     review = {
         "merge_decision": {"decision": "insufficient_evidence", "reason": "unresolved gap"},
         "findings": [],
@@ -79,6 +89,36 @@ def main() -> int:
     })
     assert compact["lanes"][0]["reviewer_findings"] == [observation]
     assert compact["lanes"][0]["route_receipts"] == [receipt]
+    finding = {"severity": "High", "location": "x.py", "observed_evidence": "bad state", "required_fix": "fix state"}
+    observation = parent.reviewer_evidence_for_chunk({"findings": [finding]}, 1, parent.source_page_receipt(None))
+    assert observation["source_page_present"] is False
+    summary = parent.merge_chunk_findings(1, parent.summarize_findings([finding]))
+    lane = {"lane_id": "lane", "reviewer_findings": [observation], "findings_summary": summary}
+    assert parent.findings_summary_is_redundant(lane)
+    reduced = parent.compact_grumpy_lane_evidence({"lanes": [lane]})["lanes"][0]
+    assert reduced["reviewer_findings"] == [observation]
+    assert reduced["findings_summary_derived_from_reviewer_findings"] is True
+    lane["findings_summary"] = summary + ["independent transport error"]
+    assert not parent.findings_summary_is_redundant(lane)
+    reduced = parent.compact_grumpy_lane_evidence({"lanes": [lane]})["lanes"][0]
+    assert reduced["findings_summary"] == lane["findings_summary"]
+    coverage = {"complete": True, "covered_page_indices": [0, 1], "expected_page_count": 2}
+    factored = parent.compact_grumpy_lane_evidence_tight({"lanes": [
+        {"lane_id": "one", "source_page_coverage": coverage, "route_receipts": [receipt]},
+        {"lane_id": "two", "source_page_coverage": coverage, "route_receipts": [different]},
+    ]})
+    for index, lane in enumerate(factored["lanes"]):
+        assert factored["source_page_coverage_table"][lane["source_page_coverage_ref"]] == coverage
+        assert lane["route_receipts"] == [[receipt], [different]][index]
+    assert parent.compact_grumpy_lane_evidence_tight(factored) == factored
+    broken = parent.deep_copy_json(factored)
+    broken["lanes"][0]["source_page_coverage_ref"] = "missing"
+    try:
+        parent.compact_grumpy_lane_evidence_tight(broken)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("missing coverage reference was accepted")
     config = {"base_prompt": str(ROOT / "prompts" / "adversarial_code_checker_prompt_v2_draft.md")}
     doc_prompt = ROOT / "prompts" / "inline_code_documenter_prompt_v0_1.md"
     assert parent.gate_prompt_contract_errors(config, doc_prompt) == {}

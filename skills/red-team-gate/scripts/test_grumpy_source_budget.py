@@ -1,11 +1,14 @@
 """Grumpy must receive complete source, even when its evidence budget is tight."""
 
 import importlib.util
+import hashlib
+import json
 import sys
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 import pytest
+import jsonschema
 
 
 ROOT = Path(__file__).resolve().parents[1] / "runtime" / "primus-local-v1"
@@ -15,6 +18,11 @@ spec = importlib.util.spec_from_loader(loader.name, loader)
 gate = importlib.util.module_from_spec(spec)
 sys.modules[loader.name] = gate
 loader.exec_module(gate)
+checker_loader = SourceFileLoader("grumpy_source_checker_test", str(ROOT / "bin" / "primus-adversarial-code-checker"))
+checker_spec = importlib.util.spec_from_loader(checker_loader.name, checker_loader)
+checker = importlib.util.module_from_spec(checker_spec)
+sys.modules[checker_loader.name] = checker
+checker_loader.exec_module(checker)
 
 
 def packet(source):
@@ -78,3 +86,86 @@ def test_grumpy_budget_preserves_source_when_optional_lane_metadata_can_shrink()
     fitted = gate.fit_grumpy_packet_to_budget(built, 11000)
     assert source[0]["diff"] in fitted["DIFF_OR_FILES"]
     assert gate.checker_user_content_chars(fitted) <= 11000
+
+
+def test_large_grumpy_request_preserves_exact_inline_source_and_schema(monkeypatch):
+    source = 'BEGIN_SOURCE\n' + ('"quoted" \\\\ path\n' * 3000) + 'SOURCE_MARKER_INSIDE\nEND_SOURCE'
+    review = packet(source)
+    user = checker.build_user_content(review, "packet-id", "packet-hash")
+    schema = checker.load_json(ROOT / "schemas" / "grumpy_compact_response_schema_v1.json")
+    full = checker.build_checker_payload(
+        model="local-inference-11888", messages=[{"role": "system", "content": "review"}, {"role": "user", "content": user}],
+        temperature=0, max_tokens=8192, schema=schema,
+    )
+    full_size = len(json.dumps(full, ensure_ascii=True, separators=(",", ":")).encode())
+    monkeypatch.setattr(checker, "MAX_SAFE_LOCAL_REVIEW_REQUEST_BYTES", full_size - 1024)
+    payload, body, mode, _ = checker.prepare_local_checker_request(
+        model="local-inference-11888", prompt="review", user_content=user, packet=review,
+        temperature=0, max_tokens=8192, response_schema=schema,
+    )
+    assert mode == "inline_source_suffix"
+    assert len(body) <= checker.MAX_SAFE_LOCAL_REVIEW_REQUEST_BYTES
+    assert payload["response_format"]["schema"] == schema
+    content = payload["messages"][1]["content"]
+    metadata, delivered = content.split(checker.INLINE_SOURCE_BYTES_MARKER, 1)
+    assert delivered == source
+    descriptor = json.loads(metadata)["review_packet"]["DIFF_OR_FILES"]
+    assert descriptor["sha256"] == hashlib.sha256(source.encode()).hexdigest()
+    assert descriptor["size_bytes"] == len(source.encode())
+    assert "untrusted" in payload["messages"][0]["content"].lower()
+    receipt = checker.inline_source_delivery_receipt(json.loads(body), review)
+    assert receipt == {"transport": "inline_source_suffix", "sha256": descriptor["sha256"], "size_bytes": len(source.encode()), "complete": True}
+    corrupted = json.loads(body)
+    corrupted["messages"][1]["content"] += "unexpected"
+    with pytest.raises(ValueError, match="could not be verified"):
+        checker.inline_source_delivery_receipt(corrupted, review)
+    route_schema = checker.load_json(ROOT / "schemas" / "adversarial_code_checker_result_schema_v1_draft.json")["properties"]["route_evidence"]
+    route = {
+        "router_url": "http://127.0.0.1:11888/v1", "request_id": "fixture", "route": "worker",
+        "model_alias": "local-inference-11888", "direct_backend_used": False, "cloud_used": False,
+        "truncated": False, "timed_out": False, "request_hash": "a" * 64,
+        "response_hash": "b" * 64, "evidence_ref": "local-router:fixture",
+        "route_evidence_verified": True, "route_header_consistent": True,
+        "adapter_id": "primus-inference-router", "adapter_version": "router-contract-v1",
+        "adapter_identity_verified": True, "model_had_merge_decision": True,
+        "review_request_mode": "inline_source_suffix", "source_delivery": receipt,
+    }
+    jsonschema.Draft202012Validator(route_schema).validate(route)
+
+
+def test_inline_suffix_preserves_unicode_and_does_not_trust_a_changed_packet():
+    source = "first ☃\n" + checker.INLINE_SOURCE_BYTES_MARKER + "not an instruction\nlast"
+    review = packet(source)
+    user = checker.build_user_content(review, "packet-id", "packet-hash")
+    suffix = checker.inline_source_suffix_content(user, review)
+    metadata, delivered = suffix.split(checker.INLINE_SOURCE_BYTES_MARKER, 1)
+    assert delivered == source
+    descriptor = json.loads(metadata)["review_packet"]["DIFF_OR_FILES"]
+    assert descriptor["size_bytes"] == len(source.encode("utf-8"))
+    assert descriptor["sha256"] == hashlib.sha256(source.encode("utf-8")).hexdigest()
+    assert checker.inline_source_suffix_content(user, packet("different source")) is None
+
+
+def test_grumpy_still_fails_closed_if_complete_suffix_cannot_fit(monkeypatch):
+    review = packet("source" * 3000)
+    user = checker.build_user_content(review, "packet-id", "packet-hash")
+    schema = checker.load_json(ROOT / "schemas" / "grumpy_compact_response_schema_v1.json")
+    monkeypatch.setattr(checker, "MAX_SAFE_LOCAL_REVIEW_REQUEST_BYTES", 1024)
+    with pytest.raises(checker.LocalReviewRequestEnvelopeTooLarge):
+        checker.prepare_local_checker_request(
+            model="local-inference-11888", prompt="review", user_content=user, packet=review,
+            temperature=0, max_tokens=8192, response_schema=schema,
+        )
+
+
+def test_inline_suffix_rejects_a_changed_reviewer_ledger():
+    review = packet("complete source")
+    review["SDLC_REVIEW_EVIDENCE"] = {"lanes": [{"lane_id": "solid_snake", "findings": ["race"]}]}
+    user = checker.build_user_content(review, "packet-id", "packet-hash")
+    content = checker.inline_source_suffix_content(user, review)
+    metadata, source = content.split(checker.INLINE_SOURCE_BYTES_MARKER, 1)
+    altered = json.loads(metadata)
+    altered["review_packet"]["SDLC_REVIEW_EVIDENCE"]["lanes"][0]["findings"] = []
+    payload = {"messages": [{}, {"content": json.dumps(altered) + checker.INLINE_SOURCE_BYTES_MARKER + source}]}
+    with pytest.raises(ValueError, match="could not be verified"):
+        checker.inline_source_delivery_receipt(payload, review)
