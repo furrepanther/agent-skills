@@ -7,8 +7,8 @@ CANONICAL_LOCAL_MODEL = "local-inference-11888"
 
 
 def validate_inference_mode(mode):
-    if mode not in {"local", "cloud"}:
-        raise ValueError(f"{INFERENCE_MODE_ENV} must be local or cloud, got {mode!r}")
+    if mode != "local":
+        raise ValueError(f"Red-Team Gate requires local inference; {INFERENCE_MODE_ENV}={mode!r} is not permitted")
     return mode
 
 
@@ -25,7 +25,7 @@ def validate_local_model_alias(model):
 def add_inference_mode(parser):
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('-c', '--cloud', dest='inference_mode', action='store_const',
-                       const='cloud', help='use configured cloud inference explicitly; never try local')
+                       const='cloud', help='retired: rejected; Red-Team Gate requires local inference')
     modes.add_argument('-l', '--local', dest='inference_mode', action='store_const',
                        const='local', help='use local inference only; fail without cloud fallback')
     parser.set_defaults(inference_mode=None)

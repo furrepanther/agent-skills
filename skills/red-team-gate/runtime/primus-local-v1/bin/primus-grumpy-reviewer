@@ -44,7 +44,7 @@ def main() -> None:
     parser.add_argument("--max-tokens", type=int, default=8192)
     parser.add_argument("--max-review-chars", type=int, default=DEFAULT_MAX_REVIEW_CHARS)
     parser.add_argument("--response-schema-file", type=Path, default=RESPONSE_SCHEMA)
-    parser.add_argument("--model", help="local router model alias; cloud uses PRIMUS_REVIEW_CLOUD_MODEL / cloud configuration", default=os.getenv("PRIMUS_GRUMPY_MODEL", os.getenv("PRIMUS_CHECKER_MODEL", DEFAULT_GRUMPY_MODEL)))
+    parser.add_argument("--model", help="canonical local router model alias", default=os.getenv("PRIMUS_GRUMPY_MODEL", os.getenv("PRIMUS_CHECKER_MODEL", DEFAULT_GRUMPY_MODEL)))
     add_inference_mode(parser)
     args = parse_inference_args(parser)
 

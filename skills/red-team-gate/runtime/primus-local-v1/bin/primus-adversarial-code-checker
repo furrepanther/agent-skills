@@ -1675,16 +1675,8 @@ def should_attempt_review_cloud_fallback(error_report: dict[str, Any], allow: bo
 def attempt_review_cloud_fallback(
     payload: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, str], bytes, bytes]:
-    config = load_review_cloud_config()
-    if not config["api_key"] or not config["base_url"] or not config["model"]:
-        raise RuntimeError("explicit cloud inference unavailable: configure matching PRIMUS_CLOUD_BASE_URL, PRIMUS_REVIEW_CLOUD_MODEL (or policy model), and provider API key")
-    cloud_payload = json.loads(json.dumps(payload, ensure_ascii=True))
-    cloud_payload["model"] = config["model"]
-    return http_json_with_headers(
-        config["base_url"].rstrip("/") + "/chat/completions",
-        cloud_payload,
-        {"Authorization": f"Bearer {config['api_key']}"},
-    )
+    # Retain the symbol for compatibility, but never connect to a provider.
+    raise RuntimeError("Red-Team Gate requires local inference; cloud fallback is retired")
 
 
 def _loads_checker_json(value: str) -> Any:
@@ -2954,14 +2946,6 @@ def coerce_result(result: dict[str, Any], *, packet: dict[str, Any], packet_id: 
         result["findings"] = map_defects_to_findings(result.get("defects"))
     result["findings"], guard_notes = apply_deterministic_finding_guards(result.get("findings", []), packet)
     result["findings"] = append_deterministic_policy_findings(result.get("findings", []), packet)
-    reviewed_text_for_noise_cap = stringify_section(packet.get("DIFF_OR_FILES", "")) + "\n" + stringify_section(packet.get("TESTS", ""))
-    if (
-        "cloud_fallback_required" in reviewed_text_for_noise_cap
-        and "x-inference-cloud-required" in reviewed_text_for_noise_cap
-        and "127.0.0.1:11888" in reviewed_text_for_noise_cap
-        and not any(f.get("blocking") for f in result.get("findings", []) if isinstance(f, dict))
-    ):
-        result["findings"] = result["findings"][:1]
     result["prompt_injection_attempts"] = normalize_prompt_injections(result.get("prompt_injection_attempts"))
     if not result["prompt_injection_attempts"]:
         result["prompt_injection_attempts"] = detect_prompt_injections(packet, result.get("findings", []))
@@ -3018,18 +3002,11 @@ def coerce_result(result: dict[str, Any], *, packet: dict[str, Any], packet_id: 
     if result["merge_decision"].get("decision") == "insufficient_evidence" and any(f.get("blocking") for f in result.get("findings", [])) and not evidence_incomplete:
         result["merge_decision"]["decision"] = "block"
         result["merge_decision"]["reason"] = "wrapper promoted missing decision to block because blocking findings remain"
-    model_had_merge_decision = bool(result.get("route_evidence", {}).get("model_had_merge_decision"))
-    if model_had_merge_decision and result["merge_decision"].get("decision") == "insufficient_evidence" and not result.get("findings"):
-        result["merge_decision"]["decision"] = "no_blocking_defect_found"
-        result["merge_decision"]["reason"] = "wrapper accepted model no-block because no findings remained after normalization"
-    if model_had_merge_decision and result["merge_decision"].get("decision") == "insufficient_evidence" and result.get("findings") and not any(f.get("blocking") for f in result.get("findings", [])):
-        result["merge_decision"]["decision"] = "no_blocking_defect_found"
-        result["merge_decision"]["reason"] = "wrapper accepted model no-block because only nonblocking findings remained"
+    # The reviewer may be unable to establish a conclusion without naming a
+    # concrete finding.  An empty finding list is never authority to turn an
+    # explicit uncertain or blocking decision into a clean review.
     if result.get("findings") and result["merge_decision"].get("decision") == "no_blocking_defect_found" and any(f.get("blocking") for f in result["findings"]):
         result["merge_decision"]["decision"] = "block"
-    if result.get("findings") and result["merge_decision"].get("decision") == "block" and not any(f.get("blocking") for f in result["findings"]):
-        result["merge_decision"]["decision"] = "no_blocking_defect_found"
-        result["merge_decision"]["reason"] = "wrapper rejected block because only nonblocking reviewer recommendations remain"
     apply_policy_gates(result, packet, finish_reason)
     result["materials_reviewed"] = ensure_list(result.get("materials_reviewed"))
     result["requirements_extracted"] = ensure_list(result.get("requirements_extracted"))
@@ -3053,7 +3030,7 @@ def main() -> int:
         help="optional schema for the model response; the normalized output still uses --schema-file",
     )
     parser.add_argument("--router-base-url", default=os.getenv("PRIMUS_INFERENCE_ROUTER_V1_URL", DEFAULT_ROUTER_BASE))
-    parser.add_argument("--model", help="local router model alias; cloud uses PRIMUS_REVIEW_CLOUD_MODEL / cloud configuration", default=os.getenv("PRIMUS_CHECKER_MODEL", DEFAULT_MODEL))
+    parser.add_argument("--model", help="canonical local router model alias", default=os.getenv("PRIMUS_CHECKER_MODEL", DEFAULT_MODEL))
     parser.add_argument(
         "--evidence-poll-s",
         type=float,
@@ -3067,13 +3044,13 @@ def main() -> int:
     parser.add_argument(
         "--allow-cloud-fallback-on-local-unavailable",
         action="store_true",
-        help="retired: rejected; use explicit -c/--cloud instead",
+        help="retired: rejected; local inference is required",
     )
     add_inference_mode(parser)
     args = parse_inference_args(parser)
 
     if args.allow_cloud_fallback_on_local_unavailable:
-        parser.error("--allow-cloud-fallback-on-local-unavailable is retired; choose -c/--cloud explicitly, or local-only (default)")
+        parser.error("--allow-cloud-fallback-on-local-unavailable is retired; local inference is required")
 
     if args.inference_mode == "local":
         try:
