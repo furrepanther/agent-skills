@@ -561,16 +561,23 @@ OUTPUT_CONTRACT_FAILURE_PATTERNS = (
     "unterminated string",
     "unexpected end of json",
 )
-REPAIRABLE_INSUFFICIENT_TERMS = (
-    "empty",
-    "missing",
-    "incomplete",
-    "not provided",
-    "not supplied",
-    "all key fields",
-    "critical fields",
-    "acceptance coverage omitted requirements",
-    "coverage row",
+REPAIRABLE_PACKET_DELIVERY_COMPLAINT = re.compile(
+    r"\breview[_ -]?packet\s+(?:(?:is|was|appears|seems)\s+)?"
+    r"(?:empty|incomplete|missing)\b"
+    r"|\b(?:required\s+)?packet\s+(?:sections?|fields?)\s+"
+    r"(?:(?:are|is|were|was)\s+)?(?:missing|empty|incomplete)\b"
+    r"|\b(?:source\s+bytes|DIFF_OR_FILES|SOURCE_ARTIFACTS|SOURCE_PAGES)\s+"
+    r"(?:(?:are|is|were|was)\s+)?not\s+(?:supplied|provided|delivered|visible)\b"
+    r"|\b(?:source\s+bytes|DIFF_OR_FILES|SOURCE_ARTIFACTS|SOURCE_PAGES)\s+"
+    r"(?:(?:are|is|were|was)\s+)?(?:missing|empty|incomplete)\b"
+    r"|\b(?:missing|empty|incomplete)\s+(?:required\s+)?"
+    r"(?:source\s+bytes|DIFF_OR_FILES|SOURCE_ARTIFACTS|SOURCE_PAGES)\b",
+    re.IGNORECASE,
+)
+PACKET_FINDING_LOCATION = re.compile(
+    r"^\s*(?:review[_ -]?packet|packet|DIFF_OR_FILES|SOURCE_ARTIFACTS|SOURCE_PAGES|SOURCE_FILE_SAMPLES)"
+    r"(?:\s+overall|[.\[\]:].*)?\s*$",
+    re.IGNORECASE,
 )
 REQUIRED_PACKET_FIELDS = (
     "TASK",
@@ -6509,6 +6516,15 @@ def resolve_verified_pointer_transport_block(
     return True
 
 
+def _explicit_packet_delivery_finding(finding: dict[str, Any]) -> bool:
+    if not PACKET_FINDING_LOCATION.search(str(finding.get("location") or "")):
+        return False
+    text = " ".join(
+        str(finding.get(field) or "") for field in ("observed_evidence", "required_fix")
+    )
+    return bool(REPAIRABLE_PACKET_DELIVERY_COMPLAINT.search(text))
+
+
 def targeted_repair_reason(
     result: dict[str, Any] | None,
     parse_error: str,
@@ -6522,6 +6538,39 @@ def targeted_repair_reason(
         return "review output/schema is repairable"
     if not isinstance(result, dict):
         return ""
+    findings = result.get("findings", [])
+    gaps = result.get("test_assertion_gaps", [])
+    risks = result.get("residual_risks", [])
+    if not isinstance(findings, list) or not isinstance(gaps, list) or not isinstance(risks, list):
+        return ""
+    # A retry must not replace an independent test gap or residual risk with a
+    # later response. Only explicit packet-delivery complaints may be retried.
+    if any(
+        not isinstance(gap, dict)
+        or not REPAIRABLE_PACKET_DELIVERY_COMPLAINT.search(str(gap.get("gap") or ""))
+        for gap in gaps
+    ) or any(
+        not isinstance(risk, str) or not REPAIRABLE_PACKET_DELIVERY_COMPLAINT.search(risk)
+        for risk in risks
+    ):
+        return ""
+    verified_page = verified_source_page_review_scope(lane_packet) is not None
+    # A repaired result replaces this one in the lane aggregate. Never spend a
+    # transport retry if doing so could discard an independent code finding.
+    if any(
+        not isinstance(finding, dict)
+        or not (
+            _explicit_packet_delivery_finding(finding)
+            or (
+                verified_page
+                and PACKET_FINDING_LOCATION.search(str(finding.get("location") or ""))
+                and _is_pointer_transport_finding(finding)
+            )
+            or _is_verified_page_absence_finding(finding, lane_packet)
+        )
+        for finding in findings
+    ):
+        return ""
     if verified_source_page_scope_only_block(result, lane_packet):
         return ""
     if pointer_only_evidence_block(result, lane_packet):
@@ -6529,14 +6578,13 @@ def targeted_repair_reason(
     merge = result.get("merge_decision") if isinstance(result.get("merge_decision"), dict) else {}
     if merge.get("decision") != "insufficient_evidence":
         return ""
-    findings = result.get("findings") if isinstance(result.get("findings"), list) else []
-    evidence_text = " ".join(
-        [str(merge.get("reason") or "")]
-        + [str(item.get("observed_evidence") or "") for item in findings if isinstance(item, dict)]
-        + [str(item.get("required_fix") or "") for item in findings if isinstance(item, dict)]
-    ).lower()
-    if packet_evidence_defects(lane_packet) or any(term in evidence_text for term in REPAIRABLE_INSUFFICIENT_TERMS):
+    if packet_evidence_defects(lane_packet):
         return "reviewer reported recoverable insufficient evidence"
+    if REPAIRABLE_PACKET_DELIVERY_COMPLAINT.search(str(merge.get("reason") or "")):
+        return "reviewer reported recoverable insufficient evidence"
+    for finding in findings:
+        if _explicit_packet_delivery_finding(finding):
+            return "reviewer reported recoverable insufficient evidence"
     return ""
 
 
