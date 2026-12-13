@@ -29,7 +29,8 @@ def _fixture():
         route = {"router_url": "http://127.0.0.1:11888/v1", "adapter_id": "primus-inference-router",
                  "adapter_version": "router-contract-v1", "model_alias": gate.DEFAULT_GRUMPY_MODEL,
                  "cloud_used": False, "direct_backend_used": False, "route_evidence_verified": True,
-                 "route_header_consistent": True, "request_id": f"req-{page['page_index']}",
+                 "route_header_consistent": True, "router_input_integrity": "unchunked-v1",
+                 "request_id": f"req-{page['page_index']}",
                  "evidence_ref": f"local-{page['page_index']}",
                  "source_delivery": gate._delivery_from_source_page_identity(identity)}
         receipt = gate.compact_route_receipt({"route_evidence": route}, lane_id="grumpy_final")

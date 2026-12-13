@@ -351,6 +351,9 @@
     "route_evidence": {
       "additionalProperties": false,
       "properties": {
+        "router_input_integrity": {
+          "type": "string"
+        },
         "review_request_mode": {
           "enum": ["full", "compact_large_envelope", "inline_source_suffix", "cloud"]
         },

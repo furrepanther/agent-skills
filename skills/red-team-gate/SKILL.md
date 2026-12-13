@@ -77,6 +77,12 @@ constraint, or a limit on an unrelated promotion gate.
   direct-provider/model signal, invalid response, timeout, or cloud handoff
   fails closed and makes the affected decision `unknown`; never invent,
   install, or update that adapter.
+- A reviewer request also needs the local router's exact, request-bound token
+  count and `unchunked-v1` input-integrity attestation. Require the full
+  requested completion budget and bind the count to the subsequent generation;
+  an estimated count, successful HTTP status, or producer-side source hash does
+  not prove that the worker received the complete source. If the router lacks
+  this interface or its attestation, fail closed before counting the review.
 - Stay within the user-scoped local files, services, and repository paths.
   Upstream GitHub code is read-only. If GitHub code must be modified, work only
   in the user's personal fork; never push, merge into, or write to upstream.

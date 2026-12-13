@@ -56,8 +56,12 @@ def main() -> int:
         "model_alias": CANONICAL_MODEL,
         "route_header_consistent": True,
         "adapter_identity_verified": True,
+        "adapter_id": "primus-inference-router",
+        "adapter_version": "router-contract-v1",
+        "router_input_integrity": "unchunked-v1",
         "request_id": "request-1",
         "cloud_used": False,
+        "direct_backend_used": False,
         "truncated": False,
     }
     assert checker.local_router_route_evidence_is_valid(good)

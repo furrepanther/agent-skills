@@ -5377,6 +5377,7 @@ def compact_route_receipt(result: dict[str, Any] | None, *, lane_id: str) -> dic
         "direct_backend_used": route.get("direct_backend_used"),
         "route_evidence_verified": route.get("route_evidence_verified"),
         "route_header_consistent": route.get("route_header_consistent"),
+        "router_input_integrity": route.get("router_input_integrity"),
         "request_id": str(route.get("request_id") or ""),
         "evidence_ref": str(route.get("evidence_ref") or ""),
         "route_evidence_present": True,
@@ -5396,15 +5397,20 @@ def local_route_receipt_valid(receipt: dict[str, Any]) -> bool:
     base_valid = bool(
         receipt.get("route_evidence_present") is True
         and receipt.get("router_url") == "http://127.0.0.1:11888/v1"
-        and receipt.get("adapter_id")
-        and receipt.get("adapter_version")
+        and receipt.get("adapter_id") == "primus-inference-router"
+        and receipt.get("adapter_version") == "router-contract-v1"
         and receipt.get("model_alias") == DEFAULT_GRUMPY_MODEL
         and receipt.get("cloud_used") is False
         and receipt.get("direct_backend_used") is False
         and receipt.get("route_evidence_verified") is True
         and receipt.get("route_header_consistent") is True
-        and receipt.get("request_id")
-        and receipt.get("evidence_ref")
+        and receipt.get("router_input_integrity") == "unchunked-v1"
+        and isinstance(receipt.get("request_id"), str)
+        and bool(receipt["request_id"].strip())
+        and receipt["request_id"] == receipt["request_id"].strip()
+        and receipt["request_id"].lower() != "unknown"
+        and isinstance(receipt.get("evidence_ref"), str)
+        and bool(receipt["evidence_ref"].strip())
     )
     if not base_valid:
         return False

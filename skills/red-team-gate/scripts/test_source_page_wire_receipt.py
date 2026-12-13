@@ -62,7 +62,8 @@ def _route(page, delivery=None):
         "router_url": "http://127.0.0.1:11888/v1", "adapter_id": "primus-inference-router",
         "adapter_version": "router-contract-v1", "model_alias": parent.DEFAULT_GRUMPY_MODEL,
         "cloud_used": False, "direct_backend_used": False, "route_evidence_verified": True,
-        "route_header_consistent": True, "request_id": "request-1", "evidence_ref": "route-1",
+        "route_header_consistent": True, "router_input_integrity": "unchunked-v1",
+        "request_id": "request-1", "evidence_ref": "route-1",
         "route_evidence_present": True, "source_page": parent.source_page_receipt(page),
     }
     if delivery is not None:
@@ -158,7 +159,8 @@ def test_checker_main_emits_receipt_for_the_sent_page(monkeypatch, tmp_path, use
         response = {"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]}
         headers = {"x-request-id": "fixture-request", "x-inference-route": "worker",
                    "x-inference-adapter-id": checker.EXPECTED_LOCAL_ROUTER_ADAPTER_ID,
-                   "x-inference-adapter-version": checker.EXPECTED_LOCAL_ROUTER_ADAPTER_VERSION}
+                   "x-inference-adapter-version": checker.EXPECTED_LOCAL_ROUTER_ADAPTER_VERSION,
+                   "x-inference-router-input-integrity": "unchunked-v1"}
         body = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode()
         return response, headers, body, json.dumps(response).encode()
 
@@ -263,7 +265,8 @@ def test_checker_main_accepts_empty_page_fields_on_inline_review(monkeypatch, tm
         response = {"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]}
         headers = {"x-request-id": "inline-request", "x-inference-route": "worker",
                    "x-inference-adapter-id": checker.EXPECTED_LOCAL_ROUTER_ADAPTER_ID,
-                   "x-inference-adapter-version": checker.EXPECTED_LOCAL_ROUTER_ADAPTER_VERSION}
+                   "x-inference-adapter-version": checker.EXPECTED_LOCAL_ROUTER_ADAPTER_VERSION,
+                   "x-inference-router-input-integrity": "unchunked-v1"}
         return response, headers, json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode(), b"{}"
 
     monkeypatch.setattr(checker, "checker_prompt_contract_defects", lambda prompt: [])
@@ -272,6 +275,28 @@ def test_checker_main_accepts_empty_page_fields_on_inline_review(monkeypatch, tm
                                     "--prompt-file", str(prompt_path), "--schema-file", str(schema_path)])
     assert checker.main() == 0
     assert len(calls) == 1
+
+
+def test_checker_main_rejects_missing_router_input_attestation(monkeypatch, tmp_path):
+    packet = _packet()
+    input_path, prompt_path = tmp_path / "input.json", tmp_path / "prompt.md"
+    schema_path, output_path = tmp_path / "schema.json", tmp_path / "output.json"
+    input_path.write_text(json.dumps(packet), encoding="utf-8")
+    prompt_path.write_text("local review", encoding="utf-8")
+    schema_path.write_text('{"type":"object"}', encoding="utf-8")
+
+    def fake_request(url, payload, router, poll, attempts):
+        response = {"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]}
+        headers = {"x-request-id": "fixture-request", "x-inference-route": "worker",
+                   "x-inference-adapter-id": checker.EXPECTED_LOCAL_ROUTER_ADAPTER_ID,
+                   "x-inference-adapter-version": checker.EXPECTED_LOCAL_ROUTER_ADAPTER_VERSION}
+        return response, headers, json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode(), b"{}"
+
+    monkeypatch.setattr(checker, "checker_prompt_contract_defects", lambda prompt: [])
+    monkeypatch.setattr(checker, "local_http_json_with_evidence_and_retries", fake_request)
+    monkeypatch.setattr(sys, "argv", ["checker", "--input", str(input_path), "--output", str(output_path),
+                                    "--prompt-file", str(prompt_path), "--schema-file", str(schema_path)])
+    assert checker.main() != 0
 
 
 @pytest.mark.parametrize("missing_key", ["SOURCE_PAGES", "SOURCE_DELIVERY"])

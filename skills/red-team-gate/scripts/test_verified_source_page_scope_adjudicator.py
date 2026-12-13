@@ -363,6 +363,7 @@ def test_recovered_local_retry_evidence_survives_lane_receipt_compaction():
         "direct_backend_used": False,
         "route_evidence_verified": True,
         "route_header_consistent": True,
+        "router_input_integrity": "unchunked-v1",
         "request_id": "successful-request-id",
         "evidence_ref": "local-router-success",
         "structured_output_error_attempts": [{

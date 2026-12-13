@@ -852,11 +852,17 @@ def local_router_route_evidence_is_valid(route: dict[str, Any]) -> bool:
     return (
         route.get("router_url") == DEFAULT_ROUTER_BASE
         and route.get("model_alias") == CANONICAL_LOCAL_MODEL
-        and bool(route.get("route_header_consistent"))
-        and bool(route.get("adapter_identity_verified"))
-        and route.get("request_id") != "unknown"
-        and not bool(route.get("cloud_used"))
-        and not bool(route.get("truncated"))
+        and route.get("route_header_consistent") is True
+        and route.get("adapter_identity_verified") is True
+        and local_router_adapter_identity_is_valid(route.get("adapter_id"), route.get("adapter_version"))
+        and isinstance(route.get("request_id"), str)
+        and bool(route["request_id"].strip())
+        and route["request_id"] == route["request_id"].strip()
+        and route["request_id"].lower() != "unknown"
+        and route.get("router_input_integrity") == "unchunked-v1"
+        and route.get("cloud_used") is False
+        and route.get("direct_backend_used") is False
+        and route.get("truncated") is False
     )
 
 
@@ -1320,7 +1326,39 @@ def http_json_with_headers(
 
 
 def http_json(url: str, payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str], bytes, bytes]:
-    return http_json_with_headers(url, payload, {"X-Inference-Route": "local"})
+    """Require the Primus router's exact, request-bound source contract."""
+    parsed = urllib.parse.urlsplit(url)
+    if (parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or parsed.port != 11888
+            or parsed.username or parsed.password or parsed.path != "/v1/chat/completions"
+            or parsed.query or parsed.fragment):
+        raise ValueError("local review requires the canonical router chat endpoint")
+    limits = [payload[key] for key in ("max_tokens", "max_completion_tokens", "max_output_tokens")
+              if payload.get(key) is not None]
+    if len(limits) != 1 or type(limits[0]) is not int or limits[0] <= 0:
+        raise ValueError("local review requires one positive integer output budget")
+    headers = {"X-Inference-Route": "local", "X-Inference-Require-Full-Prompt": "true"}
+    counted, count_headers, _count_request, _count_response = http_json_with_headers(
+        url + "/count_tokens", payload, headers
+    )
+    binding = counted.get("binding_token")
+    if (count_headers.get("x-inference-route") != "worker"
+            or str(count_headers.get("x-inference-cloud-required") or "").lower() == "true"
+            or str(count_headers.get("x-inference-direct-backend") or "").lower() == "true"
+            or not local_router_adapter_identity_is_valid(
+                count_headers.get("x-inference-adapter-id"), count_headers.get("x-inference-adapter-version")
+            )
+            or counted.get("count_scope") != "next_worker_dispatch"
+            or not isinstance(binding, str) or len(binding) > 4096
+            or re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", binding) is None
+            or type(counted.get("prompt_tokens")) is not int or counted["prompt_tokens"] <= 0
+            or type(counted.get("max_completion_tokens")) is not int):
+        raise ValueError("local review exact token count is missing or unverified")
+    if counted["max_completion_tokens"] != limits[0]:
+        raise ValueError(
+            f"insufficient review completion budget: requested {limits[0]}, "
+            f"available {counted['max_completion_tokens']}"
+        )
+    return http_json_with_headers(url, payload, {**headers, "X-Inference-Count-Binding": binding})
 
 
 def decode_body(body: bytes) -> str:
@@ -3361,6 +3399,7 @@ def main() -> int:
     route = {
         "router_url": args.router_base_url.rstrip("/") if not used_review_cloud_fallback else "explicit-cloud-review",
         "request_id": str(headers.get("x-request-id") or response_json.get("id") or "unknown"),
+        "router_input_integrity": str(headers.get("x-inference-router-input-integrity") or ""),
         "route": (
             "explicit_cloud_review"
             if used_review_cloud_fallback
@@ -3377,7 +3416,7 @@ def main() -> int:
             if used_review_cloud_fallback
             else str(headers.get("x-inference-adapter-version") or "")
         ),
-        "direct_backend_used": used_review_cloud_fallback,
+        "direct_backend_used": used_review_cloud_fallback or str(headers.get("x-inference-direct-backend", "")).lower() == "true",
         "cloud_used": used_review_cloud_fallback or str(headers.get("x-inference-cloud-required", "")).lower() == "true" or str(headers.get("x-inference-route", "")).lower() in {"cloud", "cloud_required"},
         "truncated": finish_reason in {"length", "content_filter"},
         "timed_out": False,
@@ -3396,7 +3435,7 @@ def main() -> int:
     elif page_scope is not None:
         route["source_delivery"] = source_page_delivery_receipt(json.loads(request_body), packet)
     route_header = str(headers.get("x-inference-route") or "").lower()
-    route["route_header_consistent"] = used_review_cloud_fallback or route_header in {"worker", "local", "worker_error"}
+    route["route_header_consistent"] = used_review_cloud_fallback or route_header in {"worker", "local"}
     route["adapter_identity_verified"] = (
         used_review_cloud_fallback
         or local_router_adapter_identity_is_valid(route["adapter_id"], route["adapter_version"])
