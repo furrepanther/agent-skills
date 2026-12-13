@@ -49,6 +49,7 @@ def test_solid_snake_oversize_stops_main_before_any_dispatch_or_output(tmp_path,
     config_path.write_text(json.dumps({"lanes": _lanes()}))
     monkeypatch.setattr(gate, "gate_prompt_contract_errors", lambda *args: {})
     monkeypatch.setattr(gate, "validate_local_router_token_capacity", lambda *args: {})
+    monkeypatch.setattr(gate, "validate_local_router_review_count_interface", lambda: {"status": "available"})
     dispatches = []
     monkeypatch.setattr(gate.subprocess, "run", lambda *args, **kwargs: dispatches.append(args))
     monkeypatch.setattr(sys, "argv", ["review", "--input", str(packet_path), "--config", str(config_path),

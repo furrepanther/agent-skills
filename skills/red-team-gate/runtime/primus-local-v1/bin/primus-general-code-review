@@ -166,6 +166,64 @@ CONTEXT_ERROR_PATTERNS = (
 )
 
 
+class _RejectReviewPreflightRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "review preflight redirect refused", headers, fp)
+
+
+def validate_local_router_review_count_interface() -> dict[str, Any]:
+    """Probe the exact-count capability without sending source or generating text."""
+    url = LOCAL_ROUTER_BASE_URL + "/chat/completions/count_tokens"
+    payload = {
+        "model": CANONICAL_LOCAL_MODEL,
+        "messages": [{"role": "user", "content": "Red-Team Gate capability preflight"}],
+        "max_tokens": 16,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json",
+                 "X-Inference-Route": "local", "X-Inference-Require-Full-Prompt": "true"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RejectReviewPreflightRedirects())
+    try:
+        with opener.open(request, timeout=5.0) as response:
+            status = response.getcode()
+            headers = {str(k).lower(): str(v) for k, v in response.headers.items()}
+            body = response.read(16_385)
+    except urllib.error.HTTPError as exc:
+        raise ValueError(f"local router count interface returned HTTP {exc.code}") from exc
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"local router count interface unavailable: {type(exc).__name__}") from exc
+    if status != 200 or len(body) > 16_384:
+        raise ValueError("local router count interface returned an invalid or oversized response")
+    try:
+        counted = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("local router count interface returned invalid JSON") from exc
+    if not isinstance(counted, dict):
+        raise ValueError("local router count interface returned a non-object response")
+    binding = counted.get("binding_token")
+    if (
+        headers.get("x-inference-route") != "worker"
+        or headers.get("x-inference-adapter-id") != "primus-inference-router"
+        or headers.get("x-inference-adapter-version") != "router-contract-v1"
+        or headers.get("x-inference-cloud-required", "").lower() == "true"
+        or headers.get("x-inference-direct-backend", "").lower() == "true"
+        or counted.get("count_scope") != "next_worker_dispatch"
+        or not isinstance(binding, str) or len(binding) > 4096
+        or re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", binding) is None
+        or type(counted.get("prompt_tokens")) is not int or counted["prompt_tokens"] <= 0
+        or type(counted.get("max_completion_tokens")) is not int
+        or counted["max_completion_tokens"] != 16
+    ):
+        raise ValueError("local router count interface attestation is missing or invalid")
+    # The binding is scoped to this probe and is never returned or persisted.
+    return {"status": "available", "count_scope": "next_worker_dispatch"}
+
+
 def validate_local_router_token_capacity(requested_budgets: list[int]) -> dict[str, Any]:
     """Fail before evidence writes if the canonical local router cannot honor budgets."""
     configured_url = (
@@ -7531,6 +7589,7 @@ def main() -> int:
         ]
         try:
             local_router_preflight = validate_local_router_token_capacity(requested_budgets)
+            local_router_preflight["review_count_interface"] = validate_local_router_review_count_interface()
         except ValueError as exc:
             raise SystemExit(f"local router preflight failed before evidence-pointer writes: {exc}") from exc
 
