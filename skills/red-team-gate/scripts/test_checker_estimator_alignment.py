@@ -114,3 +114,18 @@ def test_verified_source_page_estimate_covers_actual_child_payload():
     packet_id, digest = CHILD.packet_identity(normalized)
     actual = len(CHILD.build_user_content(normalized, packet_id, digest).encode("utf-8"))
     assert PARENT.checker_user_content_chars(packet) >= actual
+
+
+def test_page_estimate_includes_gate_execution_evidence():
+    fixture_path = Path(__file__).with_name("test_verified_source_page_scope_adjudicator.py")
+    spec = importlib.util.spec_from_file_location("estimator_page_gate_evidence_fixture", fixture_path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    packet = module._verified_page_packet()
+    packet["GATE_EXECUTION_EVIDENCE"] = {"prior_route_receipts": [{"request_id": "receipt-🐍"}] * 20}
+    normalized = CHILD.normalize_input(copy.deepcopy(packet), Path("fixture"))
+    packet_id, digest = CHILD.packet_identity(normalized)
+    content = CHILD.build_user_content(normalized, packet_id, digest)
+    assert "prior_route_receipts" in content
+    assert PARENT.checker_user_content_chars(packet) >= len(content.encode("utf-8"))

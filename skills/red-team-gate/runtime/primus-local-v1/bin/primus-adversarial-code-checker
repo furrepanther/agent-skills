@@ -549,7 +549,7 @@ def build_user_content(packet: dict[str, Any], packet_id: str, packet_hash: str)
         reviewer_packet = {
             key: value
             for key, value in packet.items()
-            if key not in {"SOURCE_PAGES", "SOURCE_DELIVERY", "GATE_EXECUTION_EVIDENCE", "findings"}
+            if key not in {"SOURCE_PAGES", "SOURCE_DELIVERY", "findings"}
         }
         envelope = {
             "instruction": (
@@ -720,7 +720,7 @@ def source_page_delivery_receipt(payload: dict[str, Any], packet: dict[str, Any]
         page = packet["SOURCE_PAGES"][0]
         expected_packet = {
             key: value for key, value in packet.items()
-            if key not in {"SOURCE_PAGES", "SOURCE_DELIVERY", "GATE_EXECUTION_EVIDENCE", "findings"}
+            if key not in {"SOURCE_PAGES", "SOURCE_DELIVERY", "findings"}
         }
         encoded = delivered.encode("utf-8")
         digest = hashlib.sha256(encoded).hexdigest()

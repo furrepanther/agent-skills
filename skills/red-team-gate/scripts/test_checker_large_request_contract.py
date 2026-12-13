@@ -153,7 +153,7 @@ def test_large_local_request_compacts_prompt_schema_without_trimming_source():
     assert envelope["review_packet"]["DIFF_OR_FILES"] == packet["DIFF_OR_FILES"]
     assert "SOURCE_PAGES" not in envelope["review_packet"]
     assert "SOURCE_DELIVERY" not in envelope["review_packet"]
-    assert "GATE_EXECUTION_EVIDENCE" not in envelope["review_packet"]
+    assert envelope["review_packet"]["GATE_EXECUTION_EVIDENCE"] == packet["GATE_EXECUTION_EVIDENCE"]
     assert envelope["review_scope"]["mode"] == "verified_source_page_slice"
     assert envelope["review_scope"]["page_index"] == 0
     assert envelope["review_scope"]["page_count"] == 2

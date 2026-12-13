@@ -100,9 +100,21 @@ def test_actual_wire_page_is_attested_and_matches_parent_plan():
     jsonschema.Draft202012Validator(schema["properties"]["route_evidence"]["properties"]["source_delivery"]).validate(receipt)
 
 
-@pytest.mark.parametrize("mutation", ["missing", "content", "scope", "wrong_role"])
+def test_page_reviewer_receives_gate_execution_evidence():
+    packet = _packet()
+    evidence = {"current_lane": "solid_snake", "prior_route_receipts": [{"request_id": "fixture"}]}
+    packet["GATE_EXECUTION_EVIDENCE"] = evidence
+    wire = _wire(packet)
+    metadata, _ = wire["messages"][1]["content"].split(checker.SOURCE_PAGE_BYTES_MARKER, 1)
+    assert json.loads(metadata)["review_packet"]["GATE_EXECUTION_EVIDENCE"] == evidence
+    assert checker.source_page_delivery_receipt(wire, packet)["complete"] is True
+
+
+@pytest.mark.parametrize("mutation", ["missing", "content", "scope", "wrong_role", "gate_evidence"])
 def test_child_rejects_missing_changed_or_misdirected_wire_bytes(mutation):
     packet = _packet()
+    if mutation == "gate_evidence":
+        packet["GATE_EXECUTION_EVIDENCE"] = {"current_lane": "expected-lane"}
     wire = _wire(packet)
     if mutation == "missing":
         wire["messages"][1]["content"] = "metadata only"
@@ -111,8 +123,11 @@ def test_child_rejects_missing_changed_or_misdirected_wire_bytes(mutation):
     elif mutation == "scope":
         wire["messages"][1]["content"] = wire["messages"][1]["content"].replace(
             '"page_index":1', '"page_index":2', 1)
-    else:
+    elif mutation == "wrong_role":
         wire["messages"][1]["role"] = "assistant"
+    else:
+        wire["messages"][1]["content"] = wire["messages"][1]["content"].replace(
+            '"expected-lane"', '"tampered-lane"', 1)
     with pytest.raises(ValueError):
         checker.source_page_delivery_receipt(wire, packet)
 
