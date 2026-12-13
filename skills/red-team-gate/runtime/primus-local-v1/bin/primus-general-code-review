@@ -5819,6 +5819,52 @@ GRUMPY_PAGE_RECEIPT_ENCODING = (
 GRUMPY_RECEIPT_ROWS_ENCODING = (
     "For each lane, zip route_receipt_columns with each route_receipt_rows entry, then apply shared receipt defaults and page references."
 )
+GRUMPY_RECEIPT_AFFIXES_ENCODING = (
+    "For each named receipt string field, prepend its prefix and append its suffix to every stored value."
+)
+GRUMPY_SOURCE_FILE_ENCODING = (
+    "Each source_file_ref names the path and file_sha256_full in source_file_table; merge those fields into the page identity."
+)
+GRUMPY_PAGE_IDENTITY_ENCODING = (
+    "Merge source_page_identity_defaults into every source_page in source_page_receipt_table before applying source_file_ref."
+)
+
+
+def _expand_grumpy_source_file_ref(page: dict[str, Any], evidence: dict[str, Any]) -> dict[str, Any]:
+    """Reconstruct a page identity without allowing conflicting file fields."""
+    result = deep_copy_json(page)
+    defaults = evidence.get("source_page_identity_defaults")
+    if (defaults is not None) != (evidence.get("source_page_identity_encoding") == GRUMPY_PAGE_IDENTITY_ENCODING):
+        raise ValueError("Grumpy page identity encoding declaration is invalid")
+    if defaults is not None:
+        if (
+            not isinstance(defaults, dict) or not defaults
+            or not set(defaults).issubset({"source_page_present", "page_count"})
+            or ("source_page_present" in defaults and defaults["source_page_present"] is not True)
+            or ("page_count" in defaults and (type(defaults["page_count"]) is not int or defaults["page_count"] < 1))
+            or set(defaults).intersection(result)
+        ):
+            raise ValueError("Grumpy page identity defaults are invalid")
+        result.update(deep_copy_json(defaults))
+    if "source_file_ref" not in result:
+        return result
+    ref = result.pop("source_file_ref")
+    table = evidence.get("source_file_table")
+    if (
+        evidence.get("source_file_encoding") != GRUMPY_SOURCE_FILE_ENCODING
+        or not isinstance(table, dict) or not isinstance(ref, str) or ref not in table
+        or "path" in result or "file_sha256_full" in result
+    ):
+        raise ValueError("Grumpy source-file reference is invalid")
+    item = table[ref]
+    if (
+        not isinstance(item, dict) or set(item) != {"path", "file_sha256_full"}
+        or not isinstance(item["path"], str) or not item["path"]
+        or re.fullmatch(r"[0-9a-f]{64}", str(item["file_sha256_full"])) is None
+    ):
+        raise ValueError("Grumpy source-file table entry is invalid")
+    result.update(deep_copy_json(item))
+    return result
 
 
 def _delivery_from_source_page_identity(page: Any) -> dict[str, Any]:
@@ -5916,7 +5962,19 @@ def compact_grumpy_lane_evidence(evidence: Any) -> dict[str, Any]:
         not isinstance(page_receipt_table, dict) or not page_receipt_table or not isinstance(lanes, list)
     ):
         raise ValueError("Grumpy source-page receipt table is invalid")
+    source_file_table = evidence.get("source_file_table")
+    if (source_file_table is not None) != (evidence.get("source_file_encoding") == GRUMPY_SOURCE_FILE_ENCODING):
+        raise ValueError("Grumpy source-file encoding declaration is invalid")
+    if "source_file_encoding" in evidence and source_file_table is None:
+        raise ValueError("Grumpy source-file encoding declaration is unreferenced")
+    if source_file_table is not None and (not isinstance(source_file_table, dict) or not source_file_table):
+        raise ValueError("Grumpy source-file table is invalid")
+    if "source_page_identity_defaults" in evidence and not isinstance(page_receipt_table, dict):
+        raise ValueError("Grumpy page identity defaults are unreferenced")
+    if "source_page_identity_encoding" in evidence and "source_page_identity_defaults" not in evidence:
+        raise ValueError("Grumpy page identity encoding is unreferenced")
     used_page_receipts: set[str] = set()
+    used_source_files: set[str] = set()
     for lane in lanes if isinstance(lanes, list) else []:
         if not isinstance(lane, dict) or not isinstance(lane.get("route_receipts", []), list):
             raise ValueError("Grumpy source-page receipt lane is invalid")
@@ -5934,20 +5992,49 @@ def compact_grumpy_lane_evidence(evidence: Any) -> dict[str, Any]:
             pair = page_receipt_table[ref]
             if not isinstance(pair, dict) or not isinstance(pair.get("source_page"), dict):
                 raise ValueError("Grumpy source-page receipt table entry is invalid")
+            file_ref = pair["source_page"].get("source_file_ref")
+            page = _expand_grumpy_source_file_ref(pair["source_page"], evidence)
+            if file_ref is not None:
+                used_source_files.add(file_ref)
             if set(pair) == {"source_page", "source_delivery"} and isinstance(pair["source_delivery"], dict):
-                receipt.update(deep_copy_json(pair))
+                receipt["source_page"] = page
+                receipt["source_delivery"] = deep_copy_json(pair["source_delivery"])
             elif (
                 set(pair) == {"source_page", "source_delivery_from_page"}
                 and pair["source_delivery_from_page"] is True
                 and page_encoding == GRUMPY_PAGE_RECEIPT_ENCODING
             ):
-                receipt["source_page"] = deep_copy_json(pair["source_page"])
-                receipt["source_delivery"] = _delivery_from_source_page_identity(pair["source_page"])
+                receipt["source_page"] = page
+                receipt["source_delivery"] = _delivery_from_source_page_identity(page)
             else:
                 raise ValueError("Grumpy source-page receipt table entry is invalid")
             used_page_receipts.add(ref)
     if isinstance(page_receipt_table, dict) and used_page_receipts != set(page_receipt_table):
         raise ValueError("Grumpy source-page receipt table contains unreferenced entries")
+    if isinstance(source_file_table, dict) and used_source_files != set(source_file_table):
+        raise ValueError("Grumpy source-file table contains unreferenced entries")
+    affixes = evidence.get("route_receipt_string_affixes")
+    if (affixes is not None) != (evidence.get("route_receipt_string_affixes_encoding") == GRUMPY_RECEIPT_AFFIXES_ENCODING):
+        raise ValueError("Grumpy receipt string affix declaration is invalid")
+    if "route_receipt_string_affixes_encoding" in evidence and affixes is None:
+        raise ValueError("Grumpy receipt string affix declaration is unreferenced")
+    if affixes is not None:
+        if not isinstance(affixes, dict) or not affixes or not set(affixes).issubset({"request_id", "evidence_ref"}):
+            raise ValueError("Grumpy receipt string affixes are invalid")
+        if not isinstance(lanes, list) or any(not isinstance(lane, dict) or not isinstance(lane.get("route_receipts", []), list) for lane in lanes):
+            raise ValueError("Grumpy receipt string affix lanes are invalid")
+        route_receipts = [receipt for lane in lanes for receipt in lane.get("route_receipts", [])]
+        if not route_receipts:
+            raise ValueError("Grumpy receipt string affixes are unreferenced")
+        for field, values in affixes.items():
+            if (not isinstance(values, dict) or set(values) != {"prefix", "suffix"}
+                    or not all(isinstance(values[key], str) for key in ("prefix", "suffix"))
+                    or not (values["prefix"] or values["suffix"])):
+                raise ValueError("Grumpy receipt string affixes are invalid")
+            for receipt in route_receipts:
+                if not isinstance(receipt, dict) or not isinstance(receipt.get(field), str):
+                    raise ValueError("Grumpy receipt string affix field is invalid")
+                receipt[field] = values["prefix"] + receipt[field] + values["suffix"]
     decision_table = evidence.get("reviewer_merge_decision_table")
     if decision_table is not None:
         if not isinstance(decision_table, dict) or not isinstance(lanes, list):
@@ -6149,6 +6236,67 @@ def compact_grumpy_lane_evidence_tight(evidence: Any) -> dict[str, Any]:
     if page_receipt_table:
         compact["source_page_receipt_table"] = page_receipt_table
         compact["source_page_receipt_encoding"] = GRUMPY_PAGE_RECEIPT_ENCODING
+        file_counts: dict[str, int] = {}
+        for pair in page_receipt_table.values():
+            page = pair["source_page"]
+            if isinstance(page.get("path"), str) and isinstance(page.get("file_sha256_full"), str):
+                key = json.dumps([page["path"], page["file_sha256_full"]], ensure_ascii=True, separators=(",", ":"))
+                file_counts[key] = file_counts.get(key, 0) + 1
+        file_ids: dict[str, str] = {}
+        file_table: dict[str, Any] = {}
+        for pair in page_receipt_table.values():
+            page = pair["source_page"]
+            if not isinstance(page.get("path"), str) or not isinstance(page.get("file_sha256_full"), str):
+                continue
+            key = json.dumps([page["path"], page["file_sha256_full"]], ensure_ascii=True, separators=(",", ":"))
+            if file_counts[key] <= 1:
+                continue
+            if "source_file_ref" in page:
+                raise ValueError("Grumpy source-file reference conflicts with file fields")
+            ref = file_ids.setdefault(key, f"F{len(file_ids) + 1}")
+            file_table[ref] = {"path": page.pop("path"), "file_sha256_full": page.pop("file_sha256_full")}
+            page["source_file_ref"] = ref
+        if file_table:
+            compact["source_file_table"] = file_table
+            compact["source_file_encoding"] = GRUMPY_SOURCE_FILE_ENCODING
+        page_rows = [pair["source_page"] for pair in page_receipt_table.values()]
+        if len(page_rows) > 1:
+            page_defaults = {
+                field: deep_copy_json(page_rows[0][field])
+                for field in ("source_page_present", "page_count")
+                if field in page_rows[0] and all(field in page and page[field] == page_rows[0][field] for page in page_rows[1:])
+            }
+            if page_defaults:
+                for page in page_rows:
+                    for field in page_defaults:
+                        del page[field]
+                compact["source_page_identity_defaults"] = page_defaults
+                compact["source_page_identity_encoding"] = GRUMPY_PAGE_IDENTITY_ENCODING
+    # Shared prefixes/suffixes are encoded only when every receipt carries the
+    # field and the resulting representation is smaller. Decoding restores the
+    # exact original request IDs and evidence references.
+    affixes: dict[str, dict[str, str]] = {}
+    for field in ("request_id", "evidence_ref"):
+        if len(receipts) < 2 or not all(isinstance(item, dict) and isinstance(item.get(field), str) for item in receipts):
+            continue
+        values = [item[field] for item in receipts]
+        prefix = os.path.commonprefix(values)
+        suffix = os.path.commonprefix([value[::-1] for value in values])[::-1]
+        suffix_length = min(len(suffix), min(len(value) - len(prefix) for value in values))
+        suffix = suffix[-suffix_length:] if suffix_length else ""
+        if not prefix and not suffix:
+            continue
+        stripped = [value[len(prefix):len(value) - len(suffix) if suffix else None] for value in values]
+        before_size = _serialized_chars(values)
+        after_size = _serialized_chars(stripped) + _serialized_chars({field: {"prefix": prefix, "suffix": suffix}}) + len(GRUMPY_RECEIPT_AFFIXES_ENCODING)
+        if after_size >= before_size:
+            continue
+        affixes[field] = {"prefix": prefix, "suffix": suffix}
+        for receipt, value in zip(receipts, stripped):
+            receipt[field] = value
+    if affixes:
+        compact["route_receipt_string_affixes"] = affixes
+        compact["route_receipt_string_affixes_encoding"] = GRUMPY_RECEIPT_AFFIXES_ENCODING
     # Uniform receipt dictionaries can be represented as explicit columns and
     # rows. Preserve every field and value; mixed shapes remain dictionaries.
     row_encoding_used = False
@@ -6215,6 +6363,89 @@ def compact_grumpy_lane_evidence_tight(evidence: Any) -> dict[str, Any]:
     return compact
 
 
+GRUMPY_PAGE_PLAN_ENCODING = (
+    "Each source_page_review_plan_refs entry names the source_page in SDLC_REVIEW_EVIDENCE.source_page_receipt_table."
+)
+
+
+def _restore_grumpy_page_plan(packet: dict[str, Any]) -> Any:
+    """Reconstruct an exact page plan, rejecting ambiguous or missing references."""
+    execution = packet.get("GATE_EXECUTION_EVIDENCE")
+    if not isinstance(execution, dict):
+        return None
+    if "source_page_review_plan_refs" not in execution:
+        if "source_page_review_plan_encoding" in execution:
+            raise ValueError("Grumpy page-plan encoding is unreferenced")
+        return deep_copy_json(execution.get("source_page_review_plan"))
+    refs = execution["source_page_review_plan_refs"]
+    ledger = packet.get("SDLC_REVIEW_EVIDENCE")
+    table = ledger.get("source_page_receipt_table") if isinstance(ledger, dict) else None
+    if (
+        "source_page_review_plan" in execution
+        or execution.get("source_page_review_plan_encoding") != GRUMPY_PAGE_PLAN_ENCODING
+        or not isinstance(refs, list) or not refs or not isinstance(table, dict)
+    ):
+        raise ValueError("Grumpy page-plan references are invalid")
+    plan = []
+    for ref in refs:
+        if not isinstance(ref, str) or ref not in table or not isinstance(table[ref], dict):
+            raise ValueError("Grumpy page-plan reference is invalid")
+        page = table[ref].get("source_page")
+        if not isinstance(page, dict):
+            raise ValueError("Grumpy page-plan table entry is invalid")
+        plan.append(_expand_grumpy_source_file_ref(page, ledger))
+    return plan
+
+
+def _factor_grumpy_page_plan(packet: dict[str, Any]) -> dict[str, Any]:
+    """Reuse existing receipt-table identities only when the complete plan maps exactly."""
+    candidate = deep_copy_json(packet)
+    execution = candidate.get("GATE_EXECUTION_EVIDENCE")
+    ledger = candidate.get("SDLC_REVIEW_EVIDENCE")
+    if not isinstance(execution, dict) or not isinstance(ledger, dict):
+        return candidate
+    if "source_page_review_plan_refs" in execution:
+        _restore_grumpy_page_plan(candidate)
+        return candidate
+    plan, table = execution.get("source_page_review_plan"), ledger.get("source_page_receipt_table")
+    if not isinstance(plan, list) or not plan or not isinstance(table, dict) or not table:
+        return candidate
+    lookup: dict[str, str] = {}
+    for ref, pair in table.items():
+        if isinstance(ref, str) and isinstance(pair, dict) and isinstance(pair.get("source_page"), dict):
+            page = _expand_grumpy_source_file_ref(pair["source_page"], ledger)
+            key = json.dumps(page, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+            lookup.setdefault(key, ref)
+    refs = []
+    for page in plan:
+        key = json.dumps(page, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+        if key not in lookup:
+            return candidate
+        refs.append(lookup[key])
+    execution["source_page_review_plan_refs"] = refs
+    execution["source_page_review_plan_encoding"] = GRUMPY_PAGE_PLAN_ENCODING
+    del execution["source_page_review_plan"]
+    if _restore_grumpy_page_plan(candidate) != plan:
+        raise ValueError("Grumpy page-plan compaction changed the review plan")
+    return candidate
+
+
+def _grumpy_finding_summaries(lane: dict[str, Any]) -> list[Any]:
+    """Expand only summaries explicitly proven derivable from full findings."""
+    if "findings_summary" in lane:
+        if not isinstance(lane["findings_summary"], list):
+            raise ValueError("Grumpy finding summary is invalid")
+        return lane["findings_summary"]
+    if lane.get("findings_summary_derived_from_reviewer_findings") is not True:
+        return []
+    summaries: list[str] = []
+    for item in lane.get("reviewer_findings", []):
+        if not isinstance(item, dict) or type(item.get("chunk_index")) is not int or not isinstance(item.get("findings"), list):
+            raise ValueError("Grumpy derived finding summary is invalid")
+        summaries.extend(merge_chunk_findings(item["chunk_index"], summarize_findings(item["findings"])))
+    return summaries
+
+
 def _require_grumpy_evidence_round_trip(original: Any, encoded: Any) -> None:
     """Reject compaction that changes lane coverage, receipts, or reviewer findings."""
     before = compact_grumpy_lane_evidence(original)
@@ -6231,7 +6462,7 @@ def _require_grumpy_evidence_round_trip(original: Any, encoded: Any) -> None:
             raise ValueError("Grumpy receipt compaction changed a lane receipt")
         if any(prior.get(field) != restored.get(field) for field in (
             "status", "decision", "blocking_findings", "coverage_blocking", "source_page_coverage", "reviewer_findings",
-        )):
+        )) or _grumpy_finding_summaries(prior) != _grumpy_finding_summaries(restored):
             raise ValueError("Grumpy evidence compaction changed a lane finding or outcome")
 
 
@@ -6273,6 +6504,9 @@ def fit_grumpy_packet_to_budget(packet: dict[str, Any], max_review_chars: int) -
         if isinstance(candidate.get("SDLC_REVIEW_EVIDENCE"), dict):
             candidate["SDLC_REVIEW_EVIDENCE"] = compact(candidate["SDLC_REVIEW_EVIDENCE"])
             _require_grumpy_evidence_round_trip(packet["SDLC_REVIEW_EVIDENCE"], candidate["SDLC_REVIEW_EVIDENCE"])
+            candidate = _factor_grumpy_page_plan(candidate)
+            if _restore_grumpy_page_plan(candidate) != _restore_grumpy_page_plan(packet):
+                raise ValueError("Grumpy page-plan compaction changed the review plan")
         if candidate.get("DIFF_OR_FILES") != packet.get("DIFF_OR_FILES"):
             raise ValueError("Grumpy review packet preflight failed: complete source was changed")
         last_size = checker_user_content_chars(candidate)

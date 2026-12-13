@@ -1,6 +1,7 @@
 """Shared page receipt metadata must compact and reconstruct without loss."""
 
 import copy
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -49,10 +50,50 @@ def _evidence():
     ]}
 
 
+def _evidence_with_long_route_ids():
+    evidence = _evidence()
+    template = evidence["lanes"]
+    evidence["lanes"] = [copy.deepcopy(template[index % len(template)]) for index in range(8)]
+    for lane_index, lane in enumerate(evidence["lanes"]):
+        lane["lane_id"] = f"lane-{lane_index}"
+        for page_index, receipt in enumerate(lane["route_receipts"]):
+            receipt["lane_id"] = lane["lane_id"]
+            receipt["request_id"] = "chatcmpl-" + format(lane_index * 16 + page_index, "032x")
+            receipt["evidence_ref"] = f"local-router:2026-12-13T15:0{page_index}:00Z:elapsed=32.{lane_index}23s:finish=stop"
+    return evidence
+
+
+def test_shared_route_string_affixes_round_trip_exactly():
+    evidence = _evidence_with_long_route_ids()
+    packed = gate.compact_grumpy_lane_evidence_tight(evidence)
+    assert set(packed["route_receipt_string_affixes"]) == {"request_id", "evidence_ref"}
+    assert gate.compact_grumpy_lane_evidence(packed) == gate.compact_grumpy_lane_evidence(evidence)
+
+
+@pytest.mark.parametrize("mutation", ["missing_encoding", "bad_field", "bad_affix", "missing_field"])
+def test_malformed_route_string_affixes_fail_closed(mutation):
+    packed = gate.compact_grumpy_lane_evidence_tight(_evidence_with_long_route_ids())
+    broken = copy.deepcopy(packed)
+    if mutation == "missing_encoding":
+        del broken["route_receipt_string_affixes_encoding"]
+    elif mutation == "bad_field":
+        broken["route_receipt_string_affixes"]["source_page"] = {"prefix": "x", "suffix": ""}
+    elif mutation == "bad_affix":
+        broken["route_receipt_string_affixes"]["request_id"]["prefix"] = True
+    else:
+        lane = broken["lanes"][0]
+        column = lane["route_receipt_columns"].index("request_id")
+        lane["route_receipt_rows"][0][column] = None
+    with pytest.raises(ValueError):
+        gate.compact_grumpy_lane_evidence(broken)
+
+
 def test_repeated_page_receipts_round_trip_with_every_finding_intact():
     original = gate.compact_grumpy_lane_evidence(_evidence())
     packed = gate.compact_grumpy_lane_evidence_tight(_evidence())
     assert len(packed["source_page_receipt_table"]) == 2
+    assert len(packed["source_file_table"]) == 1
+    assert packed["source_page_identity_defaults"] == {"source_page_present": True, "page_count": 2}
     assert all(pair.get("source_delivery_from_page") is True for pair in packed["source_page_receipt_table"].values())
     assert all("source_page_receipt_ref" in lane["route_receipt_columns"] for lane in packed["lanes"])
     assert gate.compact_grumpy_lane_evidence(packed) == original
@@ -106,8 +147,13 @@ def test_legacy_full_receipt_table_remains_decodable():
     packed = gate.compact_grumpy_lane_evidence_tight(_evidence())
     legacy = copy.deepcopy(packed)
     for pair in legacy["source_page_receipt_table"].values():
+        pair["source_page"] = gate._expand_grumpy_source_file_ref(pair["source_page"], legacy)
         pair["source_delivery"] = gate._delivery_from_source_page_identity(pair["source_page"])
         del pair["source_delivery_from_page"]
+    del legacy["source_file_table"]
+    del legacy["source_file_encoding"]
+    del legacy["source_page_identity_defaults"]
+    del legacy["source_page_identity_encoding"]
     legacy["source_page_receipt_encoding"] = gate.GRUMPY_PAGE_RECEIPT_ENCODING_LEGACY
     assert gate.compact_grumpy_lane_evidence(legacy) == gate.compact_grumpy_lane_evidence(_evidence())
 
@@ -126,6 +172,36 @@ def test_factored_receipt_ledger_survives_the_actual_checker_wire():
     assert gate.compact_grumpy_lane_evidence(delivered) == gate.compact_grumpy_lane_evidence(_evidence())
 
 
+def test_page_plan_reuses_receipt_table_and_round_trips():
+    evidence = _evidence()
+    ledger = gate.compact_grumpy_lane_evidence_tight(evidence)
+    plan = [receipt["source_page"] for receipt in evidence["lanes"][0]["route_receipts"]]
+    packet = {"SDLC_REVIEW_EVIDENCE": ledger, "GATE_EXECUTION_EVIDENCE": {"source_page_review_plan": plan}}
+    encoded = gate._factor_grumpy_page_plan(packet)
+    assert "source_page_review_plan" not in encoded["GATE_EXECUTION_EVIDENCE"]
+    assert gate._restore_grumpy_page_plan(encoded) == plan
+    assert packet["GATE_EXECUTION_EVIDENCE"]["source_page_review_plan"] == plan
+
+
+@pytest.mark.parametrize("mutation", ["unknown_ref", "missing_table", "conflicting_plan", "missing_encoding"])
+def test_page_plan_reference_corruption_fails_closed(mutation):
+    evidence = _evidence()
+    ledger = gate.compact_grumpy_lane_evidence_tight(evidence)
+    plan = [receipt["source_page"] for receipt in evidence["lanes"][0]["route_receipts"]]
+    packet = {"SDLC_REVIEW_EVIDENCE": ledger, "GATE_EXECUTION_EVIDENCE": {"source_page_review_plan": plan}}
+    encoded = gate._factor_grumpy_page_plan(packet)
+    if mutation == "unknown_ref":
+        encoded["GATE_EXECUTION_EVIDENCE"]["source_page_review_plan_refs"][0] = "unknown"
+    elif mutation == "missing_table":
+        del encoded["SDLC_REVIEW_EVIDENCE"]["source_page_receipt_table"]
+    elif mutation == "conflicting_plan":
+        encoded["GATE_EXECUTION_EVIDENCE"]["source_page_review_plan"] = []
+    else:
+        del encoded["GATE_EXECUTION_EVIDENCE"]["source_page_review_plan_encoding"]
+    with pytest.raises(ValueError):
+        gate._restore_grumpy_page_plan(encoded)
+
+
 @pytest.mark.parametrize("mutation", ["false_flag", "conflicting_delivery", "bad_page"])
 def test_derived_receipt_table_rejects_invalid_or_ambiguous_entries(mutation):
     packed = gate.compact_grumpy_lane_evidence_tight(_evidence())
@@ -137,6 +213,39 @@ def test_derived_receipt_table_rejects_invalid_or_ambiguous_entries(mutation):
         pair["source_delivery"] = {"complete": True}
     else:
         pair["source_page"]["size_bytes"] = True
+    with pytest.raises(ValueError):
+        gate.compact_grumpy_lane_evidence(broken)
+
+
+@pytest.mark.parametrize("mutation", ["missing_table", "unknown_ref", "conflicting_path", "missing_encoding", "unreferenced"])
+def test_source_file_table_corruption_fails_closed(mutation):
+    packed = gate.compact_grumpy_lane_evidence_tight(_evidence())
+    broken = copy.deepcopy(packed)
+    page = next(iter(broken["source_page_receipt_table"].values()))["source_page"]
+    if mutation == "missing_table":
+        del broken["source_file_table"]
+    elif mutation == "unknown_ref":
+        page["source_file_ref"] = "unknown"
+    elif mutation == "conflicting_path":
+        page["path"] = "wrong.py"
+    elif mutation == "missing_encoding":
+        del broken["source_file_encoding"]
+    else:
+        broken["source_file_table"]["unused"] = copy.deepcopy(next(iter(broken["source_file_table"].values())))
+    with pytest.raises(ValueError):
+        gate.compact_grumpy_lane_evidence(broken)
+
+
+@pytest.mark.parametrize("mutation", ["missing_encoding", "conflicting_field", "invalid_default"])
+def test_source_page_defaults_corruption_fails_closed(mutation):
+    packed = gate.compact_grumpy_lane_evidence_tight(_evidence())
+    broken = copy.deepcopy(packed)
+    if mutation == "missing_encoding":
+        del broken["source_page_identity_encoding"]
+    elif mutation == "conflicting_field":
+        next(iter(broken["source_page_receipt_table"].values()))["source_page"]["page_count"] = 2
+    else:
+        broken["source_page_identity_defaults"]["page_count"] = True
     with pytest.raises(ValueError):
         gate.compact_grumpy_lane_evidence(broken)
 
@@ -170,6 +279,15 @@ def test_round_trip_guard_rejects_erased_reviewer_risk():
         gate._require_grumpy_evidence_round_trip(evidence, packed)
 
 
+def test_round_trip_guard_rejects_erased_independent_finding_summary():
+    evidence = _evidence()
+    evidence["lanes"][0]["findings_summary"] = ["independent finding retained"]
+    packed = gate.compact_grumpy_lane_evidence_tight(evidence)
+    del packed["lanes"][0]["findings_summary"]
+    with pytest.raises(ValueError, match="finding"):
+        gate._require_grumpy_evidence_round_trip(evidence, packed)
+
+
 @pytest.mark.parametrize("mutation", ["duplicate_column", "short_row", "conflict", "missing_columns", "missing_encoding"])
 def test_malformed_receipt_row_encoding_fails_closed(mutation):
     packed = gate.compact_grumpy_lane_evidence_tight(_evidence())
@@ -187,3 +305,58 @@ def test_malformed_receipt_row_encoding_fails_closed(mutation):
         del broken["route_receipt_rows_encoding"]
     with pytest.raises(ValueError):
         gate.compact_grumpy_lane_evidence(broken)
+
+
+def test_39_page_eight_lane_handoff_fits_without_losing_receipts_or_findings():
+    artifacts = []
+    for index in range(10):
+        content = "x" * ((4 if index < 9 else 3) * 4096)
+        artifacts.append({"path": f"repo/memory/component_{index:02d}.py", "content": content,
+                          "file_sha256_full": hashlib.sha256(content.encode()).hexdigest()})
+    pages = gate._source_review_pages_from_artifacts(artifacts, page_bytes=4096)
+    assert len(pages) == 39
+    pointer = {"memory_id": "sm-fixture", "source_packet_sha256": "a" * 64,
+               "verified": True, "retention_verified": True}
+    original = {"TASK": "Review source.", "ACCEPTANCE_CRITERIA": ["Review source."],
+                "DIFF_OR_FILES": [artifact["path"] for artifact in artifacts], "TESTS": ["T1|assertion=pass|covers=AC-001|status=PASS"],
+                "EVIDENCE": [{"id": "e1", "criterion_id": "AC-001", "test_or_locus": "tests",
+                              "input_boundary": "fixture", "observed_outcome": "pass", "status": "pass",
+                              "artifact_ref": "inline:test"}], "KNOWN_CONSTRAINTS": ["local only"],
+                "OUT_OF_SCOPE": ["deployment"],
+                "PROVENANCE": {"provenance_verified": True, "complete_packet": True,
+                               "repo_or_scope": "fixture", "base_revision": "a" * 40,
+                               "temporary_evidence_pointer": pointer,
+                               "full_artifacts_transport": gate.full_artifacts_transport_attestation({"FULL_ARTIFACTS": artifacts})}}
+    samples, sample_digest = gate._source_file_samples_from_artifacts(artifacts)
+    original = gate._attach_source_review_page(original, pointer=pointer, source_page=pages[0],
+                                                source_samples=samples, source_samples_sha256=sample_digest,
+                                                lane_id="grumpy_final")
+    lanes = []
+    for lane_index in range(8):
+        receipts = []
+        for page in pages:
+            identity = gate.source_page_receipt(page)
+            request = "chatcmpl-" + hashlib.sha256(f"{lane_index}-{page['page_index']}".encode()).hexdigest()[:32]
+            receipt = _receipt(f"lane{lane_index}", 0, request)
+            receipt["source_page"] = identity
+            receipt["source_delivery"] = gate._delivery_from_source_page_identity(identity)
+            receipt["evidence_ref"] = f"local-router:2026-12-13T15:{page['page_index'] % 60:02d}:00Z:elapsed=32.123s:finish=stop"
+            receipts.append(receipt)
+        lanes.append({"lane_id": f"lane{lane_index}", "status": "ok", "decision": "no_blocking_defect_found",
+                      "blocking_findings": 0, "route_receipts": receipts, "findings_summary": [],
+                      "reviewer_findings": [{"chunk_index": 39, "findings": [], "residual_risks": ["retain this risk"]}]
+                      if lane_index == 7 else [],
+                      "source_page_coverage": {"complete": True, "expected_page_count": len(pages),
+                                               "covered_page_indices": list(range(len(pages))),
+                                               "expected_route_receipt_count": len(receipts)}})
+    grumpy = gate.build_grumpy_packet(original, lanes, 12000, 4000, 1000, include_source_page=True,
+                                       source_page_review_plan=[gate.source_page_receipt(page) for page in pages])
+    fitted = gate.fit_grumpy_packet_to_budget(grumpy, 48000)
+    assert gate.checker_user_content_chars(fitted) <= 48000
+    assert fitted["SOURCE_PAGES"] == grumpy["SOURCE_PAGES"]
+    gate._require_grumpy_evidence_round_trip(grumpy["SDLC_REVIEW_EVIDENCE"], fitted["SDLC_REVIEW_EVIDENCE"])
+    assert gate._restore_grumpy_page_plan(fitted) == gate._restore_grumpy_page_plan(grumpy)
+    overflowing = copy.deepcopy(grumpy)
+    overflowing["SDLC_REVIEW_EVIDENCE"]["lanes"][-1]["reviewer_findings"][0]["residual_risks"].append("y" * 100000)
+    with pytest.raises(ValueError, match="preflight failed"):
+        gate.fit_grumpy_packet_to_budget(overflowing, 56000)
