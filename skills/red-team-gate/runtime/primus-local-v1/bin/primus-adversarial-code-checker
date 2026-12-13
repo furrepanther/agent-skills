@@ -1448,11 +1448,13 @@ class LocalPromptCapacityError(RuntimeError):
 
 
 def validate_current_router_prompt_budget(router_base_url: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """Fail before each generation if the router could replace source with excerpts.
+    """Reject clearly oversized source using live policy and a density heuristic.
 
     The router may otherwise convert an oversized prompt to managed chunks while
-    returning an ordinary successful route receipt. Use its advertised safe
-    character/token ratio conservatively, including room for chat overhead.
+    returning an ordinary successful route receipt. The advertised character
+    ratio is not an exact tokenizer; a successful estimate is not proof that
+    the worker can fit the request. The router must still fail loudly if its
+    own tokenizer rejects the complete prompt.
     """
     if normalize_router_base_url(router_base_url) != DEFAULT_ROUTER_BASE:
         raise LocalPromptCapacityError("noncanonical local router")
@@ -1499,16 +1501,32 @@ def validate_current_router_prompt_budget(router_base_url: str, payload: dict[st
             max(len(message["content"]), len(message["content"].encode("utf-8")))
             for message in messages
         )
+        # Hexadecimal IDs and hashes can tokenize much more densely than
+        # ordinary prose. Budget one token per byte in long hex runs rather
+        # than applying the router's average character ratio to them.
+        hash_like_bytes = sum(
+            len(match.group(0))
+            for message in messages
+            for match in re.finditer(r"[0-9a-fA-F]{8,}", message["content"])
+        )
     except UnicodeEncodeError as exc:
         raise LocalPromptCapacityError("review message is not valid UTF-8") from exc
-    estimated_tokens = (prompt_chars + ratio - 1) // ratio + len(messages) * 8 + 256
+    ordinary_bytes = prompt_chars - hash_like_bytes
+    estimated_tokens = hash_like_bytes + (ordinary_bytes + ratio - 1) // ratio + len(messages) * 8 + 256
     allowed_tokens = min(max_prompt, max_total - max(minimum, requested), safe_chars // ratio)
     if estimated_tokens > allowed_tokens:
         raise LocalPromptCapacityError(
             f"profile {profile_name} cannot carry complete review source: "
-            f"conservative_prompt_tokens={estimated_tokens}, allowed={allowed_tokens}"
+            f"estimated_prompt_tokens={estimated_tokens}, allowed={allowed_tokens}; exact token count is unavailable"
         )
-    return {"profile": profile_name, "conservative_prompt_tokens": estimated_tokens, "allowed_prompt_tokens": allowed_tokens}
+    return {
+        "profile": profile_name,
+        "estimated_prompt_tokens": estimated_tokens,
+        "conservative_prompt_tokens": estimated_tokens,  # legacy field; the estimate is not exact
+        "estimate_method": "hash_density_heuristic_v1",
+        "exact_token_count_verified": False,
+        "allowed_prompt_tokens": allowed_tokens,
+    }
 
 
 def local_http_json_with_evidence_and_retries(

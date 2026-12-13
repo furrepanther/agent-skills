@@ -1,6 +1,7 @@
 """The local reviewer must never silently accept router-managed source excerpts."""
 
 import importlib.util
+import hashlib
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 import sys
@@ -73,6 +74,22 @@ def test_multibyte_source_cannot_bypass_prompt_budget(monkeypatch):
     payload["messages"][1]["content"] = "😀" * 12000
     with pytest.raises(CHECKER.LocalPromptCapacityError, match="complete review source"):
         CHECKER.validate_current_router_prompt_budget(CHECKER.DEFAULT_ROUTER_BASE, payload)
+
+
+def test_hash_dense_receipts_do_not_pass_on_character_ratio_alone(monkeypatch):
+    monkeypatch.setattr(CHECKER, "_probe_local_json", lambda _url: {"ok": True, "payload": policy()})
+    payload = request(1)
+    hashes = " ".join(hashlib.sha256(str(index).encode()).hexdigest() for index in range(330))
+    payload["messages"][1]["content"] = hashes + (" ordinary prose" * 1500)
+    assert len(payload["messages"][1]["content"]) // 3 < 15360
+    with pytest.raises(CHECKER.LocalPromptCapacityError, match="complete review source"):
+        CHECKER.validate_current_router_prompt_budget(CHECKER.DEFAULT_ROUTER_BASE, payload)
+
+
+def test_prompt_budget_does_not_claim_an_exact_token_count(monkeypatch):
+    monkeypatch.setattr(CHECKER, "_probe_local_json", lambda _url: {"ok": True, "payload": policy()})
+    result = CHECKER.validate_current_router_prompt_budget(CHECKER.DEFAULT_ROUTER_BASE, request(1000))
+    assert result["exact_token_count_verified"] is False
 
 
 def test_local_policy_probe_disables_environment_proxies(monkeypatch):
