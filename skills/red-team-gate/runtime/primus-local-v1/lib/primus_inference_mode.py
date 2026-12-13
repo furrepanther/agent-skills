@@ -1,5 +1,6 @@
 """Trusted launcher mode shared by Primus review and Agent Mail helpers."""
 
+import argparse
 import os
 
 INFERENCE_MODE_ENV = "PRIMUS_INFERENCE_MODE"
@@ -22,10 +23,15 @@ def validate_local_model_alias(model):
         )
     return value
 
+class _RejectCloudMode(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        parser.error(f"{option_string or '--cloud'} is not permitted; Red-Team Gate requires local inference")
+
+
 def add_inference_mode(parser):
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument('-c', '--cloud', dest='inference_mode', action='store_const',
-                       const='cloud', help='retired: rejected; Red-Team Gate requires local inference')
+    modes.add_argument('-c', '--cloud', action=_RejectCloudMode, nargs=0,
+                       help='retired: rejected; Red-Team Gate requires local inference')
     modes.add_argument('-l', '--local', dest='inference_mode', action='store_const',
                        const='local', help='use local inference only; fail without cloud fallback')
     parser.set_defaults(inference_mode=None)

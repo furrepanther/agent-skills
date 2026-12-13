@@ -75,3 +75,14 @@ def test_router_context_does_not_discard_independent_review_findings():
     )
     scenarios = {item["failure_scenario"] for item in result["findings"]}
     assert {finding["description"] for finding in findings} <= scenarios
+
+
+def test_independent_mixed_severity_findings_are_retained():
+    findings = [
+        {"severity": "High", "blocking": True, "description": "A real failure is unreported."},
+        {"severity": "Low", "blocking": False, "description": "A separate edge case is unclear."},
+    ]
+    result = _normalize("block", findings)
+    scenarios = {item["failure_scenario"] for item in result["findings"]}
+    assert {finding["description"] for finding in findings} <= scenarios
+    assert result["merge_decision"]["decision"] == "block"

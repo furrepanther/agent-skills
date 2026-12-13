@@ -1,5 +1,6 @@
 """Review entrypoints must reject cloud routes before reading packets or dispatching."""
 
+import argparse
 import importlib.util
 import os
 from pathlib import Path
@@ -50,3 +51,13 @@ def test_direct_checker_cloud_fallback_cannot_connect(monkeypatch):
     with pytest.raises(RuntimeError, match="cloud fallback is retired"):
         checker.attempt_review_cloud_fallback({"messages": [{"role": "user", "content": "source"}]})
     assert calls == []
+
+
+def test_generic_argument_parser_rejects_cloud_even_without_the_wrapper(monkeypatch, capsys):
+    monkeypatch.syspath_prepend(str(LIB))
+    from primus_inference_mode import add_inference_mode
+    parser = argparse.ArgumentParser()
+    add_inference_mode(parser)
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--cloud"])
+    assert "--cloud is not permitted" in capsys.readouterr().err
