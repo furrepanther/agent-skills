@@ -5844,6 +5844,36 @@ def compact_grumpy_lane_evidence(evidence: Any) -> dict[str, Any]:
                 receipt_count += 1
         if not receipt_count:
             raise ValueError("Grumpy route receipt defaults are unreferenced")
+    page_receipt_table = evidence.get("source_page_receipt_table")
+    if page_receipt_table is not None and (
+        not isinstance(page_receipt_table, dict) or not page_receipt_table or not isinstance(lanes, list)
+    ):
+        raise ValueError("Grumpy source-page receipt table is invalid")
+    used_page_receipts: set[str] = set()
+    for lane in lanes if isinstance(lanes, list) else []:
+        if not isinstance(lane, dict) or not isinstance(lane.get("route_receipts", []), list):
+            raise ValueError("Grumpy source-page receipt lane is invalid")
+        for receipt in lane.get("route_receipts", []):
+            if not isinstance(receipt, dict):
+                raise ValueError("Grumpy source-page receipt is invalid")
+            if "source_page_receipt_ref" not in receipt:
+                continue
+            ref = receipt.pop("source_page_receipt_ref")
+            if (
+                not isinstance(page_receipt_table, dict) or not isinstance(ref, str)
+                or ref not in page_receipt_table or "source_page" in receipt or "source_delivery" in receipt
+            ):
+                raise ValueError("Grumpy source-page receipt reference is invalid")
+            pair = page_receipt_table[ref]
+            if (
+                not isinstance(pair, dict) or set(pair) != {"source_page", "source_delivery"}
+                or not isinstance(pair["source_page"], dict) or not isinstance(pair["source_delivery"], dict)
+            ):
+                raise ValueError("Grumpy source-page receipt table entry is invalid")
+            receipt.update(deep_copy_json(pair))
+            used_page_receipts.add(ref)
+    if isinstance(page_receipt_table, dict) and used_page_receipts != set(page_receipt_table):
+        raise ValueError("Grumpy source-page receipt table contains unreferenced entries")
     decision_table = evidence.get("reviewer_merge_decision_table")
     if decision_table is not None:
         if not isinstance(decision_table, dict) or not isinstance(lanes, list):
@@ -6009,6 +6039,36 @@ def compact_grumpy_lane_evidence_tight(evidence: Any) -> dict[str, Any]:
                     del receipt[key]
             compact["route_receipt_defaults"] = defaults
             compact["route_receipt_encoding"] = "Merge these defaults into every lane route receipt; fields are disjoint."
+    # A page identity and the child-owned byte receipt recur across reviewer
+    # lanes. Factor only identical pairs and keep an explicit lossless table;
+    # neither a digest nor this table substitutes for delivered source bytes.
+    pair_counts: dict[str, int] = {}
+    for receipt in receipts:
+        if isinstance(receipt, dict) and isinstance(receipt.get("source_page"), dict) and isinstance(receipt.get("source_delivery"), dict):
+            pair = {"source_page": receipt["source_page"], "source_delivery": receipt["source_delivery"]}
+            key = json.dumps(pair, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+            pair_counts[key] = pair_counts.get(key, 0) + 1
+    page_receipt_table: dict[str, Any] = {}
+    page_receipt_ids: dict[str, str] = {}
+    for receipt in receipts:
+        if not isinstance(receipt, dict) or not isinstance(receipt.get("source_page"), dict) or not isinstance(receipt.get("source_delivery"), dict):
+            continue
+        pair = {"source_page": receipt["source_page"], "source_delivery": receipt["source_delivery"]}
+        key = json.dumps(pair, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+        if pair_counts[key] <= 1:
+            continue
+        if "source_page_receipt_ref" in receipt:
+            raise ValueError("Grumpy source-page receipt reference conflicts with source fields")
+        ref = page_receipt_ids.setdefault(key, f"P{len(page_receipt_ids) + 1}")
+        page_receipt_table[ref] = deep_copy_json(pair)
+        del receipt["source_page"]
+        del receipt["source_delivery"]
+        receipt["source_page_receipt_ref"] = ref
+    if page_receipt_table:
+        compact["source_page_receipt_table"] = page_receipt_table
+        compact["source_page_receipt_encoding"] = (
+            "Each source_page_receipt_ref names the complete source_page and source_delivery pair in source_page_receipt_table."
+        )
     if len(tight_lanes) > 1:
         shared = {
             key: deep_copy_json(tight_lanes[0][key])
