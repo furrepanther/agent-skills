@@ -5369,14 +5369,19 @@ def route_receipt_for_dispatch_attempt(
     lane_id: str,
     source_page: dict[str, Any] | None,
     attempt: str,
+    route_path: Path | None = None,
 ) -> dict[str, Any]:
     """Capture route evidence for one exact checker invocation, including failures."""
     parsed: dict[str, Any] | None = None
-    if output_path.is_file():
+    evidence_path = route_path if route_path is not None else output_path
+    if evidence_path.is_file():
         try:
-            candidate, _parse_error = load_json_or_error(output_path)
+            if route_path is not None:
+                candidate = load_json(evidence_path)
+            else:
+                candidate, _parse_error = load_json_or_error(evidence_path)
             if isinstance(candidate, dict):
-                parsed = candidate
+                parsed = {"route_evidence": candidate} if route_path is not None else candidate
         except (OSError, ValueError, json.JSONDecodeError):
             parsed = None
     receipt = compact_route_receipt(parsed, lane_id=lane_id)
@@ -7226,6 +7231,7 @@ def main() -> int:
         grumpy_output = args.raw_dir / "grumpy_final.result.json"
         grumpy_raw = args.raw_dir / "grumpy_final.raw.txt"
         grumpy_stderr = args.raw_dir / "grumpy_final.stderr.txt"
+        grumpy_route_path = args.raw_dir / "grumpy_final.route.json"
         grumpy_output_paths = [str(grumpy_output)]
         grumpy_raw_paths = [str(grumpy_raw)]
         grumpy_stderr_paths = [str(grumpy_stderr)]
@@ -7239,6 +7245,8 @@ def main() -> int:
             str(grumpy_output),
             "--raw-output",
             str(grumpy_raw),
+            "--route-receipt-output",
+            str(grumpy_route_path),
             "--evidence-poll-s",
             str(args.evidence_poll_s),
             "--max-tokens",
@@ -7254,6 +7262,7 @@ def main() -> int:
         ]
         grumpy_output.unlink(missing_ok=True)
         grumpy_raw.unlink(missing_ok=True)
+        grumpy_route_path.unlink(missing_ok=True)
         grumpy_proc = subprocess.run(grumpy_cmd + child_mode_args(args), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
         grumpy_dispatch_count += 1
         grumpy_route_receipts.append(route_receipt_for_dispatch_attempt(
@@ -7261,6 +7270,7 @@ def main() -> int:
             lane_id="grumpy_final",
             source_page=None,
             attempt="initial",
+            route_path=grumpy_route_path,
         ))
         grumpy_stderr.write_text(grumpy_proc.stderr, encoding="utf-8")
         grumpy_retry_note = ""
@@ -7299,8 +7309,10 @@ def main() -> int:
             retry_grumpy_output = args.raw_dir / "grumpy_final.retry.result.json"
             retry_grumpy_raw = args.raw_dir / "grumpy_final.retry.raw.txt"
             retry_grumpy_stderr = args.raw_dir / "grumpy_final.retry.stderr.txt"
+            retry_grumpy_route_path = args.raw_dir / "grumpy_final.retry.route.json"
             retry_grumpy_output.unlink(missing_ok=True)
             retry_grumpy_raw.unlink(missing_ok=True)
+            retry_grumpy_route_path.unlink(missing_ok=True)
             grumpy_retry_cmd = [
                 str(args.checker),
                 "--input",
@@ -7309,6 +7321,8 @@ def main() -> int:
                 str(retry_grumpy_output),
                 "--raw-output",
                 str(retry_grumpy_raw),
+                "--route-receipt-output",
+                str(retry_grumpy_route_path),
                 "--prompt-file",
                 str(compact_grumpy_prompt),
                 "--evidence-poll-s",
@@ -7329,6 +7343,7 @@ def main() -> int:
                 lane_id="grumpy_final",
                 source_page=None,
                 attempt="compact_retry",
+                route_path=retry_grumpy_route_path,
             ))
             retry_grumpy_stderr.write_text(grumpy_proc.stderr, encoding="utf-8")
             grumpy_output = retry_grumpy_output
@@ -7356,8 +7371,10 @@ def main() -> int:
             pointer_repair_output = args.raw_dir / "grumpy_final.pointer-transport-repair.result.json"
             pointer_repair_raw = args.raw_dir / "grumpy_final.pointer-transport-repair.raw.txt"
             pointer_repair_stderr = args.raw_dir / "grumpy_final.pointer-transport-repair.stderr.txt"
+            pointer_repair_route_path = args.raw_dir / "grumpy_final.pointer-transport-repair.route.json"
             pointer_repair_output.unlink(missing_ok=True)
             pointer_repair_raw.unlink(missing_ok=True)
+            pointer_repair_route_path.unlink(missing_ok=True)
             repair_cmd = [
                 str(args.checker),
                 "--input",
@@ -7366,6 +7383,8 @@ def main() -> int:
                 str(pointer_repair_output),
                 "--raw-output",
                 str(pointer_repair_raw),
+                "--route-receipt-output",
+                str(pointer_repair_route_path),
                 "--prompt-file",
                 str(repair_prompt),
                 "--evidence-poll-s",
@@ -7392,6 +7411,7 @@ def main() -> int:
                 lane_id="grumpy_final",
                 source_page=None,
                 attempt="pointer_transport_repair",
+                route_path=pointer_repair_route_path,
             ))
             pointer_repair_stderr.write_text(grumpy_proc.stderr, encoding="utf-8")
             grumpy_output = pointer_repair_output

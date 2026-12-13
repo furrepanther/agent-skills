@@ -68,6 +68,17 @@ def main() -> int:
     config = {"base_prompt": str(ROOT / "prompts" / "adversarial_code_checker_prompt_v2_draft.md")}
     doc_prompt = ROOT / "prompts" / "inline_code_documenter_prompt_v0_1.md"
     assert parent.gate_prompt_contract_errors(config, doc_prompt) == {}
+    grumpy_prompt = (ROOT / "prompts" / "grumpy_reviewer_compact_prompt_v1.md").read_text()
+    grumpy_schema = json.loads((ROOT / "schemas" / "grumpy_compact_response_schema_v1.json").read_text())
+    for key in grumpy_schema["required"]:
+        assert key in grumpy_prompt, key
+    for key in ("requirements_extracted", "test_assertions_extracted", "acceptance_coverage", "findings"):
+        item = grumpy_schema["properties"][key]["items"]
+        for field in item["required"]:
+            assert field in grumpy_prompt, (key, field)
+        for field in item["properties"].values():
+            for choice in field.get("enum", []):
+                assert choice in grumpy_prompt, (key, choice)
     with tempfile.TemporaryDirectory() as directory:
         invalid_doc = Path(directory) / "bad-doc.md"
         invalid_doc.write_text("summary only")
@@ -79,6 +90,28 @@ def main() -> int:
         assert error == "" and parent.local_route_receipt_valid(receipt)
         route_path.write_text(json.dumps({**route, "cloud_used": True}))
         assert parent.load_local_route_receipt(route_path, lane_id="inline_documentation")[1]
+        # A checker can receive a routed response but fail schema validation;
+        # retain that route evidence even though there is no result file.
+        output_path = Path(directory) / "missing-result.json"
+        route_path.write_text(json.dumps(route))
+        failed_dispatch_receipt = parent.route_receipt_for_dispatch_attempt(
+            output_path, lane_id="grumpy_final", source_page=None,
+            attempt="initial", route_path=route_path,
+        )
+        assert parent.local_route_receipt_valid(failed_dispatch_receipt)
+        assert failed_dispatch_receipt["request_id"] == "route-unique"
+        route_path.unlink()
+        missing_receipt = parent.route_receipt_for_dispatch_attempt(
+            output_path, lane_id="grumpy_final", source_page=None,
+            attempt="initial", route_path=route_path,
+        )
+        assert not parent.local_route_receipt_valid(missing_receipt)
+        route_path.write_text(json.dumps({**route, "cloud_used": True}))
+        cloud_receipt = parent.route_receipt_for_dispatch_attempt(
+            output_path, lane_id="grumpy_final", source_page=None,
+            attempt="initial", route_path=route_path,
+        )
+        assert not parent.local_route_receipt_valid(cloud_receipt)
     print("grumpy-evidence-delivery: pass")
     return 0
 
