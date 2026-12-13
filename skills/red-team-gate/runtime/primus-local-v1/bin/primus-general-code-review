@@ -4977,6 +4977,33 @@ def lane_packets_for_source_pages(
     return packets, packet_pages, selected_budget
 
 
+def preflight_all_lane_source_packets(
+    original: dict[str, Any],
+    lanes: list[dict[str, Any]],
+    requested_budget: int,
+    *,
+    source_pages: list[dict[str, Any]],
+    source_samples: list[dict[str, str]] | None,
+    source_samples_sha256: str,
+) -> None:
+    """Catch an impossible source fit before any reviewer is dispatched.
+
+    This is only a lower-bound check: later lanes also receive real preceding
+    route receipts, so their final packet must still pass its normal preflight.
+    """
+    for lane in lanes:
+        lane_id = str(lane.get("id") or "")
+        try:
+            lane_packets_for_source_pages(
+                original, requested_budget, source_pages=source_pages,
+                pointer_already_verified=True, source_samples=source_samples,
+                source_samples_sha256=source_samples_sha256, lane_id=lane_id,
+                prior_route_receipts=[],
+            )
+        except ValueError as exc:
+            raise ValueError(f"lane {lane_id} cannot fit complete source: {exc}") from exc
+
+
 def profile_text(lane: dict[str, Any], profile_char_budget: int) -> str:
     parts = [
         f"Reviewer lane id: {lane.get('id')}",
@@ -7574,6 +7601,14 @@ def main() -> int:
     lanes = sdlc_lanes(config, requested_lane_text)
     if not lanes:
         raise SystemExit("no enabled SDLC lanes selected")
+
+    try:
+        preflight_all_lane_source_packets(
+            original, lanes, effective_lane_review_chars, source_pages=source_pages,
+            source_samples=source_file_samples, source_samples_sha256=source_file_samples_sha256,
+        )
+    except ValueError as exc:
+        raise SystemExit(f"review source preflight failed before reviewer dispatch: {exc}") from exc
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.raw_dir.mkdir(parents=True, exist_ok=True)
