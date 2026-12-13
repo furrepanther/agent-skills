@@ -1075,7 +1075,7 @@ def full_artifacts_transport_attestation(packet: dict[str, Any]) -> dict[str, An
 
 
 def _canonical_source_artifacts(artifacts: Any) -> tuple[list[dict[str, Any]], str]:
-    """Validate and canonicalize the source bytes that the child will inspect."""
+    """Validate source bytes; derive an omitted size and require an exact JSON int when present."""
     if not isinstance(artifacts, list) or not artifacts:
         raise ValueError("SOURCE_ARTIFACTS must be a non-empty list")
     projected: list[dict[str, Any]] = []
@@ -1188,7 +1188,13 @@ def validate_source_review_page_delivery(packet: dict[str, Any]) -> None:
     content = page["content"]
     if (
         hashlib.sha256(content.encode("utf-8")).hexdigest() != page["page_sha256_full"]
+        or type(page.get("size_bytes")) is not int
         or page.get("size_bytes") != len(content.encode("utf-8"))
+        or type(page.get("complete_file")) is not bool
+        or (not content and page.get("complete_file") is not True)
+        or (page.get("complete_file") is True and (
+            page.get("byte_start") != 0 or page["page_sha256_full"] != page.get("file_sha256_full")
+        ))
         or len(content.encode("utf-8")) > SOURCE_REVIEW_PAGE_MAX_BYTES
         or delivery.get("page_sha256_full") != page["page_sha256_full"]
     ):
@@ -1434,13 +1440,18 @@ def _source_review_pages_from_artifacts(
 def validate_source_review_page_sequence(
     pages: list[dict[str, Any]], *, expected_artifacts: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Verify that the complete ordered page set reconstructs every source file."""
+    """Validate a sequence; expected artifacts also prove that no whole file is missing.
+
+    Without an independently verified artifact list this checks internal page
+    consistency only; it cannot prove that the sequence covers all files.
+    """
     if not isinstance(pages, list) or not pages:
         raise ValueError("source page sequence must be a non-empty list")
     expected_count = len(pages)
     reconstructed: dict[str, bytearray] = {}
     digests: dict[str, str] = {}
     next_offsets: dict[str, int] = {}
+    complete_flags_by_path: dict[str, list[bool]] = {}
     closed_paths: set[str] = set()
     previous_path = ""
     coverage: list[dict[str, Any]] = []
@@ -1461,10 +1472,11 @@ def validate_source_review_page_sequence(
             page.get("schema") != SOURCE_REVIEW_PAGE_SCHEMA
             or not path
             or not isinstance(content, str)
-            or isinstance(index, bool)
+            or type(index) is not int
             or index != expected_index
-            or isinstance(count, bool)
+            or type(count) is not int
             or count != expected_count
+            or type(page.get("complete_file")) is not bool
             or not re.fullmatch(r"[0-9a-f]{64}", file_digest)
             or not re.fullmatch(r"[0-9a-f]{64}", page_digest)
             or isinstance(start, bool)
@@ -1485,6 +1497,7 @@ def validate_source_review_page_sequence(
             or end - start != size
             or start < 0
             or end < start
+            or (size == 0 and page.get("complete_file") is not True)
             or hashlib.sha256(encoded).hexdigest() != page_digest
         ):
             raise ValueError(f"source page {expected_index} failed byte, range, or digest validation")
@@ -1496,9 +1509,11 @@ def validate_source_review_page_sequence(
             reconstructed[path] = bytearray()
             digests[path] = file_digest
             next_offsets[path] = 0
+            complete_flags_by_path[path] = []
         if digests[path] != file_digest or start != next_offsets[path]:
             raise ValueError(f"source page range or parent digest is discontinuous for {path}")
         reconstructed[path].extend(encoded)
+        complete_flags_by_path[path].append(page["complete_file"])
         next_offsets[path] = end
         previous_path = path
         coverage.append({
@@ -1515,10 +1530,9 @@ def validate_source_review_page_sequence(
     for path, content in reconstructed.items():
         if hashlib.sha256(bytes(content)).hexdigest() != digests[path]:
             raise ValueError(f"complete source-page sequence does not reconstruct {path}")
-        path_pages = [page for page in pages if page.get("path") == path]
-        complete_flags = [page.get("complete_file") is True for page in path_pages]
-        if len(path_pages) == 1:
-            if not complete_flags[0] or path_pages[0].get("byte_start") != 0:
+        complete_flags = complete_flags_by_path[path]
+        if len(complete_flags) == 1:
+            if not complete_flags[0]:
                 raise ValueError(f"single-page source file lacks its complete-file receipt: {path}")
         elif any(complete_flags):
             raise ValueError(f"multi-page source file has a false complete-file receipt: {path}")

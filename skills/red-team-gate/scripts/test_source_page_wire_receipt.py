@@ -82,6 +82,14 @@ def test_page_route_without_child_byte_receipt_is_not_coverage():
     assert not parent.local_route_receipt_valid(_route(packet["SOURCE_PAGES"][0]))
 
 
+@pytest.mark.parametrize("field,bad_value", [("size_bytes", 256.0), ("complete_file", "false")])
+def test_child_independently_rejects_untyped_page_metadata(field, bad_value):
+    packet = _packet()
+    packet["SOURCE_PAGES"][0][field] = bad_value
+    assert checker._source_review_page_delivery_defects(packet)
+    assert checker.verified_source_page_review_scope(packet) is None
+
+
 def test_actual_wire_page_is_attested_and_matches_parent_plan():
     packet = _packet()
     receipt = checker.source_page_delivery_receipt(_wire(packet), packet)

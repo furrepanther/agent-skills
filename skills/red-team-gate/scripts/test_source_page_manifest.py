@@ -68,6 +68,29 @@ def test_interleaved_pages_for_one_file_are_rejected():
         gate.validate_source_review_page_sequence(interleaved, expected_artifacts=artifacts)
 
 
+@pytest.mark.parametrize("field,bad_value", [
+    ("page_index", 0.0), ("page_count", 2.0), ("complete_file", "false"),
+    ("complete_file", None), ("complete_file", 0),
+])
+def test_page_sequence_rejects_untyped_metadata(field, bad_value):
+    artifact = _artifact("multi.py", "a" * 400)
+    pages = gate._source_review_pages_from_artifacts([artifact], page_bytes=256)
+    pages[0][field] = bad_value
+    with pytest.raises(ValueError):
+        gate.validate_source_review_page_sequence(pages, expected_artifacts=[artifact])
+
+
+def test_nonempty_file_cannot_include_a_zero_length_page():
+    artifact = _artifact("multi.py", "a" * 400)
+    pages = gate._source_review_pages_from_artifacts([artifact], page_bytes=256)
+    empty = copy.deepcopy(pages[0])
+    empty.update({"content": "", "size_bytes": 0, "byte_start": 0, "byte_end": 0,
+                  "page_sha256_full": hashlib.sha256(b"").hexdigest(), "complete_file": False})
+    pages = _renumber([empty, *pages])
+    with pytest.raises(ValueError):
+        gate.validate_source_review_page_sequence(pages, expected_artifacts=[artifact])
+
+
 def test_valid_ordered_manifest_includes_unicode_multipage_and_empty_file():
     artifacts = [_artifact("first.py", "α 中文 🐍 e\u0301 source\n" * 90), _artifact("empty.py", "")]
     pages = gate._source_review_pages_from_artifacts(artifacts, page_bytes=256)

@@ -52,6 +52,7 @@ def _page_packet(content: str) -> dict:
         "page_count": 2,
         "byte_start": 0,
         "byte_end": len(content.encode("utf-8")),
+        "complete_file": False,
     }
     return {
         "TASK": "Review the code safely.",

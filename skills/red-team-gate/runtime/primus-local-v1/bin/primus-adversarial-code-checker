@@ -198,8 +198,16 @@ def _source_review_page_delivery_defects(packet: dict[str, Any]) -> list[str]:
     actual_page_digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
     if actual_page_digest != page.get("page_sha256_full"):
         defects.append("SOURCE_PAGES page digest does not match delivered bytes")
-    if page.get("size_bytes") != len(content.encode("utf-8")):
+    if type(page.get("size_bytes")) is not int or page.get("size_bytes") != len(content.encode("utf-8")):
         defects.append("SOURCE_PAGES declared size does not match delivered bytes")
+    if type(page.get("complete_file")) is not bool:
+        defects.append("SOURCE_PAGES complete_file is not boolean")
+    elif not content and page["complete_file"] is not True:
+        defects.append("SOURCE_PAGES has an empty non-complete page")
+    elif page["complete_file"] is True and (
+        page.get("byte_start") != 0 or actual_page_digest != page.get("file_sha256_full")
+    ):
+        defects.append("SOURCE_PAGES complete-file receipt does not match file bytes")
     if len(content.encode("utf-8")) > SOURCE_REVIEW_PAGE_MAX_BYTES:
         defects.append("SOURCE_PAGES exceeds the bounded page byte cap")
     for field in ("page_index", "page_count", "byte_start", "byte_end"):
