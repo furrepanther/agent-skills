@@ -229,8 +229,9 @@ def main() -> int:
     assert compact["lanes"][0]["source_page_coverage"]["covered_page_indices"] == [0, 1]
     assert compact["lanes"][0]["lane_id"] == "solid_snake"
     tight = MODULE.compact_grumpy_lane_evidence_tight({"coverage": {}, "lanes": [lane]})
-    assert len(tight["lanes"][0]["route_receipts"]) == 2
-    assert tight["lanes"][0]["source_page_coverage"]["complete"] is True
+    restored = MODULE.compact_grumpy_lane_evidence(tight)
+    assert restored["lanes"][0]["route_receipts"] == receipts
+    assert restored["lanes"][0]["source_page_coverage"]["complete"] is True
 
     valid_receipt = receipts[0]
     assert MODULE.local_route_receipt_valid(valid_receipt)

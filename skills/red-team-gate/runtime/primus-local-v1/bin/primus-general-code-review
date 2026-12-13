@@ -5810,12 +5810,71 @@ def build_grumpy_packet(
     return packet
 
 
+GRUMPY_PAGE_RECEIPT_ENCODING_LEGACY = (
+    "Each source_page_receipt_ref names the complete source_page and source_delivery pair in source_page_receipt_table."
+)
+GRUMPY_PAGE_RECEIPT_ENCODING = (
+    "Each source_page_receipt_ref names a table entry. A source_delivery_from_page=true entry reconstructs the verified_source_page_suffix delivery from that page's digest, size, index, count, path, file digest, and byte range; complete=true."
+)
+GRUMPY_RECEIPT_ROWS_ENCODING = (
+    "For each lane, zip route_receipt_columns with each route_receipt_rows entry, then apply shared receipt defaults and page references."
+)
+
+
+def _delivery_from_source_page_identity(page: Any) -> dict[str, Any]:
+    """Reconstruct only the exact child byte-receipt shape from a typed page identity."""
+    if not isinstance(page, dict) or page.get("source_page_present") is not True:
+        raise ValueError("Grumpy source-page identity is invalid")
+    index, count = page.get("page_index"), page.get("page_count")
+    start, end, size = page.get("byte_start"), page.get("byte_end"), page.get("size_bytes")
+    if (
+        any(type(value) is not int for value in (index, count, start, end, size))
+        or count < 1 or index < 0 or index >= count or start < 0 or end < start or end - start != size
+        or not isinstance(page.get("path"), str) or not page["path"]
+        or any(re.fullmatch(r"[0-9a-f]{64}", str(page.get(field) or "")) is None
+               for field in ("page_sha256_full", "file_sha256_full"))
+    ):
+        raise ValueError("Grumpy source-page identity is invalid")
+    return {
+        "transport": "verified_source_page_suffix", "sha256": page["page_sha256_full"],
+        "size_bytes": size, "complete": True, "page_index": index, "page_count": count,
+        "path": page["path"], "file_sha256_full": page["file_sha256_full"],
+        "byte_start": start, "byte_end": end,
+    }
+
+
 def compact_grumpy_lane_evidence(evidence: Any) -> dict[str, Any]:
     """Keep typed lane coverage while leaving budget for primary evidence."""
     if not isinstance(evidence, dict):
         return {"instruction": "No SDLC lane evidence supplied."}
     evidence = deep_copy_json(evidence)
     lanes = evidence.get("lanes")
+    row_encoding_used = False
+    for lane in lanes if isinstance(lanes, list) else []:
+        if not isinstance(lane, dict):
+            continue
+        has_columns = "route_receipt_columns" in lane
+        has_rows = "route_receipt_rows" in lane
+        if not has_columns and not has_rows:
+            continue
+        row_encoding_used = True
+        columns, rows = lane.get("route_receipt_columns"), lane.get("route_receipt_rows")
+        if (
+            not has_columns or not has_rows or "route_receipts" in lane
+            or not isinstance(columns, list) or not columns
+            or any(not isinstance(column, str) or not column for column in columns)
+            or len(set(columns)) != len(columns)
+            or not isinstance(rows, list) or not rows
+            or any(not isinstance(row, list) or len(row) != len(columns) for row in rows)
+        ):
+            raise ValueError("Grumpy route receipt row encoding is invalid")
+        lane["route_receipts"] = [dict(zip(columns, row)) for row in rows]
+        del lane["route_receipt_columns"]
+        del lane["route_receipt_rows"]
+    if row_encoding_used != (evidence.get("route_receipt_rows_encoding") == GRUMPY_RECEIPT_ROWS_ENCODING):
+        raise ValueError("Grumpy route receipt row encoding declaration is invalid")
+    if "route_receipt_rows_encoding" in evidence and not row_encoding_used:
+        raise ValueError("Grumpy route receipt row encoding declaration is unreferenced")
     shared_lane_fields = evidence.get("lane_shared_fields")
     if shared_lane_fields is not None:
         if not isinstance(shared_lane_fields, dict) or not isinstance(lanes, list) or not lanes:
@@ -5845,6 +5904,14 @@ def compact_grumpy_lane_evidence(evidence: Any) -> dict[str, Any]:
         if not receipt_count:
             raise ValueError("Grumpy route receipt defaults are unreferenced")
     page_receipt_table = evidence.get("source_page_receipt_table")
+    page_encoding = evidence.get("source_page_receipt_encoding")
+    valid_page_encoding = isinstance(page_encoding, str) and page_encoding in {
+        GRUMPY_PAGE_RECEIPT_ENCODING, GRUMPY_PAGE_RECEIPT_ENCODING_LEGACY,
+    }
+    if (page_receipt_table is not None) != valid_page_encoding:
+        raise ValueError("Grumpy source-page receipt encoding declaration is invalid")
+    if "source_page_receipt_encoding" in evidence and page_receipt_table is None:
+        raise ValueError("Grumpy source-page receipt encoding declaration is unreferenced")
     if page_receipt_table is not None and (
         not isinstance(page_receipt_table, dict) or not page_receipt_table or not isinstance(lanes, list)
     ):
@@ -5865,12 +5932,19 @@ def compact_grumpy_lane_evidence(evidence: Any) -> dict[str, Any]:
             ):
                 raise ValueError("Grumpy source-page receipt reference is invalid")
             pair = page_receipt_table[ref]
-            if (
-                not isinstance(pair, dict) or set(pair) != {"source_page", "source_delivery"}
-                or not isinstance(pair["source_page"], dict) or not isinstance(pair["source_delivery"], dict)
-            ):
+            if not isinstance(pair, dict) or not isinstance(pair.get("source_page"), dict):
                 raise ValueError("Grumpy source-page receipt table entry is invalid")
-            receipt.update(deep_copy_json(pair))
+            if set(pair) == {"source_page", "source_delivery"} and isinstance(pair["source_delivery"], dict):
+                receipt.update(deep_copy_json(pair))
+            elif (
+                set(pair) == {"source_page", "source_delivery_from_page"}
+                and pair["source_delivery_from_page"] is True
+                and page_encoding == GRUMPY_PAGE_RECEIPT_ENCODING
+            ):
+                receipt["source_page"] = deep_copy_json(pair["source_page"])
+                receipt["source_delivery"] = _delivery_from_source_page_identity(pair["source_page"])
+            else:
+                raise ValueError("Grumpy source-page receipt table entry is invalid")
             used_page_receipts.add(ref)
     if isinstance(page_receipt_table, dict) and used_page_receipts != set(page_receipt_table):
         raise ValueError("Grumpy source-page receipt table contains unreferenced entries")
@@ -6060,15 +6134,40 @@ def compact_grumpy_lane_evidence_tight(evidence: Any) -> dict[str, Any]:
         if "source_page_receipt_ref" in receipt:
             raise ValueError("Grumpy source-page receipt reference conflicts with source fields")
         ref = page_receipt_ids.setdefault(key, f"P{len(page_receipt_ids) + 1}")
-        page_receipt_table[ref] = deep_copy_json(pair)
+        try:
+            derived_delivery = _delivery_from_source_page_identity(pair["source_page"])
+        except ValueError:
+            derived_delivery = None
+        page_receipt_table[ref] = (
+            {"source_page": deep_copy_json(pair["source_page"]), "source_delivery_from_page": True}
+            if derived_delivery == pair["source_delivery"]
+            else deep_copy_json(pair)
+        )
         del receipt["source_page"]
         del receipt["source_delivery"]
         receipt["source_page_receipt_ref"] = ref
     if page_receipt_table:
         compact["source_page_receipt_table"] = page_receipt_table
-        compact["source_page_receipt_encoding"] = (
-            "Each source_page_receipt_ref names the complete source_page and source_delivery pair in source_page_receipt_table."
-        )
+        compact["source_page_receipt_encoding"] = GRUMPY_PAGE_RECEIPT_ENCODING
+    # Uniform receipt dictionaries can be represented as explicit columns and
+    # rows. Preserve every field and value; mixed shapes remain dictionaries.
+    row_encoding_used = False
+    for lane in tight_lanes:
+        lane_receipts = lane.get("route_receipts")
+        if not isinstance(lane_receipts, list) or len(lane_receipts) < 2 or not all(isinstance(item, dict) for item in lane_receipts):
+            continue
+        columns = sorted(lane_receipts[0])
+        if not columns or any(set(item) != set(columns) for item in lane_receipts[1:]):
+            continue
+        rows = [[deep_copy_json(item[column]) for column in columns] for item in lane_receipts]
+        if _serialized_chars({"columns": columns, "rows": rows}) >= _serialized_chars(lane_receipts):
+            continue
+        lane["route_receipt_columns"] = columns
+        lane["route_receipt_rows"] = rows
+        del lane["route_receipts"]
+        row_encoding_used = True
+    if row_encoding_used:
+        compact["route_receipt_rows_encoding"] = GRUMPY_RECEIPT_ROWS_ENCODING
     if len(tight_lanes) > 1:
         shared = {
             key: deep_copy_json(tight_lanes[0][key])
@@ -6116,6 +6215,26 @@ def compact_grumpy_lane_evidence_tight(evidence: Any) -> dict[str, Any]:
     return compact
 
 
+def _require_grumpy_evidence_round_trip(original: Any, encoded: Any) -> None:
+    """Reject compaction that changes lane coverage, receipts, or reviewer findings."""
+    before = compact_grumpy_lane_evidence(original)
+    after = compact_grumpy_lane_evidence(encoded)
+    before_lanes, after_lanes = before.get("lanes"), after.get("lanes")
+    if (
+        before.get("coverage") != after.get("coverage")
+        or not isinstance(before_lanes, list) or not isinstance(after_lanes, list)
+        or len(before_lanes) != len(after_lanes)
+    ):
+        raise ValueError("Grumpy receipt compaction changed lane coverage")
+    for prior, restored in zip(before_lanes, after_lanes):
+        if prior.get("lane_id") != restored.get("lane_id") or prior.get("route_receipts", []) != restored.get("route_receipts", []):
+            raise ValueError("Grumpy receipt compaction changed a lane receipt")
+        if any(prior.get(field) != restored.get(field) for field in (
+            "status", "decision", "blocking_findings", "coverage_blocking", "source_page_coverage", "reviewer_findings",
+        )):
+            raise ValueError("Grumpy evidence compaction changed a lane finding or outcome")
+
+
 def refresh_packet_attestation(packet: dict[str, Any]) -> dict[str, Any]:
     """Refresh wrapper/child provenance after packet compaction.
 
@@ -6153,6 +6272,7 @@ def fit_grumpy_packet_to_budget(packet: dict[str, Any], max_review_chars: int) -
         candidate = deep_copy_json(packet)
         if isinstance(candidate.get("SDLC_REVIEW_EVIDENCE"), dict):
             candidate["SDLC_REVIEW_EVIDENCE"] = compact(candidate["SDLC_REVIEW_EVIDENCE"])
+            _require_grumpy_evidence_round_trip(packet["SDLC_REVIEW_EVIDENCE"], candidate["SDLC_REVIEW_EVIDENCE"])
         if candidate.get("DIFF_OR_FILES") != packet.get("DIFF_OR_FILES"):
             raise ValueError("Grumpy review packet preflight failed: complete source was changed")
         last_size = checker_user_content_chars(candidate)
