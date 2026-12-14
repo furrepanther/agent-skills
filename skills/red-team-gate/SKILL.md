@@ -157,16 +157,17 @@ the owning policy and in dated observations only.
 
 ### Canonical packet and lane-coverage contract
 
-- Grumpy must itself receive the source bytes or complete changed hunks for
-  its review. SDLC page receipts and a verified storage pointer are not a
-  substitute. Until the full Grumpy page-review path exists, the runtime
-  rejects pointer-backed full-gate packets before creating evidence records;
-  source that fits a validated inline tier remains reviewable inline.
-- Inline SDLC and Grumpy handoffs must retain each complete supplied source
-  body. A path list, digest index, or shortened excerpt is not source delivery.
-  If the source plus prior findings and route receipts cannot fit together,
-  fail the preflight; do not compact away source or silently drop reviewer
-  findings, unresolved test gaps, residual risks, or route receipts.
+- Grumpy must receive the source bytes for every page it reviews. For a verified
+  pointer-backed packet, dispatch one bounded, digest-verified source-page
+  request at a time, including to Grumpy; a pointer, path list, digest index,
+  or SDLC receipt alone is not source delivery. The parent must validate every
+  page and route receipt and prove complete source coverage before treating the
+  consolidated Grumpy result as final.
+- Each SDLC and Grumpy page handoff must retain the complete supplied page
+  bytes. If a page plus its required reviewer envelope cannot fit the validated
+  request ceiling, fail preflight and split/rebuild the page before dispatch.
+  Never compact away source bytes, findings, unresolved test gaps, residual
+  risks, or route receipts.
 - When JSON escaping would overflow the router envelope, the Grumpy checker
   may send the complete inline source as an untrusted final text section with
   an exact byte count and SHA-256. Its outbound route receipt must retain that
