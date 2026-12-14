@@ -34,7 +34,8 @@ _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _DEFAULT_DATACUBE_IDENTITY = Path(
     "/mnt/f/Production/antigravity/runtime/mcp_agent_mail.codex.identity.env"
 )
-_CANONICAL_DATACUBE_PROJECT = "/home/antigravity"
+_CANONICAL_PROJECT_KEY = "/home/antigravity"
+_CANONICAL_AGENT_BY_HOST = {"datacube": "PurpleCanyon", "primus": "RoseStone"}
 
 
 class AgentMailAuthError(RuntimeError):
@@ -56,27 +57,36 @@ def _identity_path() -> Path:
 
 
 def _canonical_active_project_key(host_name: str | None = None) -> str | None:
-    """Return the host's canonical mailbox project key when it is fixed by policy."""
+    """Return the exact project key required for each managed host."""
     host = (host_name or socket.gethostname()).split(".", 1)[0].lower()
-    if host.startswith("datacube"):
-        # Datacube's active Agent Mail project is case-sensitive on Linux.
-        # The deployed service source may live under /home/Antigravity, but
-        # that source directory is not the mailbox project key.
-        return _CANONICAL_DATACUBE_PROJECT
+    if host.startswith(("datacube", "primus")):
+        return _CANONICAL_PROJECT_KEY
     configured = os.environ.get("ANTIGRAVITY_AGENT_MAIL_PROJECT_KEY", "").strip()
     return configured or None
 
 
 def _validate_active_project(identity: dict[str, str], host_name: str | None = None) -> None:
-    expected = _canonical_active_project_key(host_name)
-    if expected is None:
-        return
-    actual = identity.get("AGENT_MAIL_PROJECT", "").strip()
-    if actual != expected:
-        raise AgentMailAuthError(
-            f"managed Agent Mail project mismatch: expected {expected!r}, configured {actual!r}"
-        )
+    host = (host_name or socket.gethostname()).split(".", 1)[0].lower()
+    expected_project = _canonical_active_project_key(host)
+    if expected_project is not None:
+        actual_project = identity.get("AGENT_MAIL_PROJECT", "").strip()
+        if actual_project != expected_project:
+            raise AgentMailAuthError(
+                f"managed Agent Mail project mismatch: expected {expected_project!r}, "
+                f"configured {actual_project!r}"
+            )
 
+    expected_agent = next(
+        (agent for host_prefix, agent in _CANONICAL_AGENT_BY_HOST.items() if host.startswith(host_prefix)),
+        None,
+    )
+    if expected_agent is not None:
+        actual_agent = identity.get("AGENT_MAIL_AGENT", "").strip()
+        if actual_agent != expected_agent:
+            raise AgentMailAuthError(
+                f"managed Agent Mail sender mismatch: expected {expected_agent!r}, "
+                f"configured {actual_agent!r}"
+            )
 
 def _parse_identity_value(raw: str) -> str:
     try:

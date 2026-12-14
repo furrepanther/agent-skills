@@ -125,6 +125,13 @@ loads it. Never paste, log, serialize, or place a registration token or bearer
 token in a resource URI, query string, command line, diagnostic error, or
 message body. Sanitize nonempty secret values before surfacing an error.
 
+Datacube and Primus must use the exact Agent Mail project key
+`/home/antigravity`, independent of source checkout path or working directory.
+Reject case variants and all other project-key mismatches before any mailbox
+operation. A one-time migration must update the existing project row by its
+stable slug so its messages and IDs remain unchanged. Datacube's managed sender
+is exactly `PurpleCanyon`; Primus's is exactly `RoseStone`.
+
 Use the deployed loopback endpoint from the active service configuration. Probe
 `/health/readiness` before assuming a transport is usable. The upstream default
 may differ from a managed deployment; do not hard-code a port or start/restart
@@ -142,13 +149,9 @@ work orders, replies, and status requests to `RoseStone`; do not use
 `SwiftCat` as a Primus Agent Mail recipient. Verify registered recipients with
 `agents` before initiating a new thread.
 
-On Datacube, the canonical Agent Mail project key is exactly
-`/home/antigravity` (lowercase). `/home/Antigravity` may contain deployed
-service source, but it is a distinct Linux directory and must never be used as
-the mailbox project key. The managed CLI fails closed if the configured
-Datacube project key differs from `/home/antigravity`; correct the identity and
-service configuration before retrying. Never fall back to the stale
-`mister-fixit` identity file for PurpleCanyon mail.
+The managed CLI fails closed if the project key or host-specific sender does
+not match this contract. Never fall back to the automatic repairman identity
+for PurpleCanyon mail.
 
 Use Agent Mail for authority and durable evidence. SLIM may announce that mail
 is waiting, but the recipient must retrieve the authenticated original. Use the

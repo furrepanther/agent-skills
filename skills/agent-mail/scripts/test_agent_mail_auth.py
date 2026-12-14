@@ -105,6 +105,32 @@ class AgentMailAuthTests(unittest.TestCase):
         with self.assertRaisesRegex(MODULE.AgentMailAuthError, "project mismatch"):
             MODULE._validate_active_project(identity, host_name="datacube")
 
+    def test_datacube_sender_identity_must_match_exact_canonical_name(self) -> None:
+        identity = {
+            "AGENT_MAIL_PROJECT": "/home/antigravity",
+            "AGENT_MAIL_AGENT": "purplecanyon",
+        }
+        with self.assertRaisesRegex(MODULE.AgentMailAuthError, "sender mismatch"):
+            MODULE._validate_active_project(identity, host_name="datacube")
+
+    def test_primus_uses_the_same_project_key_and_exact_rosestone_identity(self) -> None:
+        self.assertEqual(
+            MODULE._canonical_active_project_key("primus"),
+            "/home/antigravity",
+        )
+        identity = {
+            "AGENT_MAIL_PROJECT": "/home/antigravity",
+            "AGENT_MAIL_AGENT": "RoseStone",
+        }
+        MODULE._validate_active_project(identity, host_name="primus")
+        for field, value in (("AGENT_MAIL_PROJECT", "/home/Antigravity"),
+                             ("AGENT_MAIL_AGENT", "SwiftCat")):
+            invalid = dict(identity)
+            invalid[field] = value
+            with self.subTest(field=field, value=value):
+                with self.assertRaises(MODULE.AgentMailAuthError):
+                    MODULE._validate_active_project(invalid, host_name="primus")
+
     def test_project_mismatch_fails_before_any_inbox_request(self) -> None:
         identity = {
             "AGENT_MAIL_PROJECT": "/home/Antigravity",
@@ -209,9 +235,9 @@ class AgentMailAuthTests(unittest.TestCase):
 
     def test_explicit_peer_recipients_rejects_the_caller(self) -> None:
         with self.assertRaisesRegex(MODULE.AgentMailAuthError, "self-addressed"):
-            MODULE._explicit_peer_recipients(["Datacube"], "datacube")
+            MODULE._explicit_peer_recipients(["PurpleCanyon"], "purplecanyon")
         self.assertEqual(
-            MODULE._explicit_peer_recipients(["TealEagle", "TealEagle"], "Datacube"),
+            MODULE._explicit_peer_recipients(["TealEagle", "TealEagle"], "PurpleCanyon"),
             ["TealEagle"],
         )
 
@@ -301,7 +327,7 @@ class AgentMailAuthTests(unittest.TestCase):
             body_path.write_text("Please inspect the router.\n", encoding="utf-8")
             load_identity.return_value = {
                 "AGENT_MAIL_PROJECT": "/home/antigravity",
-                "AGENT_MAIL_AGENT": "Datacube",
+                "AGENT_MAIL_AGENT": "PurpleCanyon",
                 "AGENT_MAIL_URL": "http://127.0.0.1:8766/api/",
                 "_token": "secret-token",
             }
@@ -350,7 +376,7 @@ class AgentMailAuthTests(unittest.TestCase):
             body_path.write_text("Please return the review result.\n", encoding="utf-8")
             load_identity.return_value = {
                 "AGENT_MAIL_PROJECT": "/home/antigravity",
-                "AGENT_MAIL_AGENT": "Datacube",
+                "AGENT_MAIL_AGENT": "PurpleCanyon",
                 "AGENT_MAIL_URL": "http://127.0.0.1:8766/api/",
                 "_token": "secret-token",
             }
@@ -391,7 +417,7 @@ class AgentMailAuthTests(unittest.TestCase):
             reason_path.write_text("Coordinate a local-only router diagnosis.\n", encoding="utf-8")
             load_identity.return_value = {
                 "AGENT_MAIL_PROJECT": "/home/antigravity",
-                "AGENT_MAIL_AGENT": "Datacube",
+                "AGENT_MAIL_AGENT": "PurpleCanyon",
                 "AGENT_MAIL_URL": "http://127.0.0.1:8766/api/",
                 "_token": "secret-token",
             }
@@ -428,7 +454,7 @@ class AgentMailAuthTests(unittest.TestCase):
     ) -> None:
         load_identity.return_value = {
             "AGENT_MAIL_PROJECT": "/home/antigravity",
-            "AGENT_MAIL_AGENT": "Datacube",
+            "AGENT_MAIL_AGENT": "PurpleCanyon",
             "AGENT_MAIL_URL": "http://127.0.0.1:8766/api/",
             "_token": "secret-token",
         }
@@ -452,7 +478,7 @@ class AgentMailAuthTests(unittest.TestCase):
         tool_name, arguments = call_tool.call_args.args[1:]
         self.assertEqual(tool_name, "respond_contact")
         self.assertEqual(arguments["project_key"], "/home/antigravity")
-        self.assertEqual(arguments["to_agent"], "Datacube")
+        self.assertEqual(arguments["to_agent"], "PurpleCanyon")
         self.assertEqual(arguments["from_agent"], "TealEagle")
         self.assertTrue(arguments["accept"])
         self.assertEqual(arguments["ttl_seconds"], 3600)
@@ -469,7 +495,7 @@ class AgentMailAuthTests(unittest.TestCase):
     ) -> None:
         load_identity.return_value = {
             "AGENT_MAIL_PROJECT": "/home/antigravity",
-            "AGENT_MAIL_AGENT": "Datacube",
+            "AGENT_MAIL_AGENT": "PurpleCanyon",
             "AGENT_MAIL_URL": "http://127.0.0.1:8766/api/",
             "_token": "secret-token",
         }
@@ -481,7 +507,7 @@ class AgentMailAuthTests(unittest.TestCase):
                     "agent_mail_auth.py",
                     "contact-respond",
                     "--from",
-                    "Datacube",
+                    "PurpleCanyon",
                     "--accept",
                 ],
             ):
@@ -499,7 +525,7 @@ class AgentMailAuthTests(unittest.TestCase):
     ) -> None:
         load_identity.return_value = {
             "AGENT_MAIL_PROJECT": "/home/antigravity",
-            "AGENT_MAIL_AGENT": "Datacube",
+            "AGENT_MAIL_AGENT": "PurpleCanyon",
             "AGENT_MAIL_URL": "http://127.0.0.1:8766/api/",
             "_token": "secret-token",
         }
@@ -510,7 +536,7 @@ class AgentMailAuthTests(unittest.TestCase):
 
         tool_name, arguments = call_tool.call_args.args[1:]
         self.assertEqual(tool_name, "list_contacts")
-        self.assertEqual(arguments["agent_name"], "Datacube")
+        self.assertEqual(arguments["agent_name"], "PurpleCanyon")
         self.assertEqual(arguments["registration_token"], "secret-token")
 
 
