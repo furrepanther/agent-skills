@@ -20,8 +20,8 @@ fi
 host_name="$(/usr/bin/hostname -s 2>/dev/null | /usr/bin/tr '[:upper:]' '[:lower:]')"
 case "$host_name" in
   datacube*)
-    python_bin="/home/Antigravity/.venv-antigravity/bin/python"
-    source_root="/home/Antigravity/mcp_agent_mail/src"
+    python_bin="${ANTIGRAVITY_AGENT_MAIL_PYTHON_BIN:-/home/Antigravity/.venv-antigravity/bin/python}"
+    source_root="${MCP_AGENT_MAIL_SRC_ROOT:-/home/Antigravity/mcp_agent_mail/src}"
     ;;
   primus*)
     python_bin="${ANTIGRAVITY_AGENT_MAIL_PYTHON_BIN:-}"

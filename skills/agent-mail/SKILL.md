@@ -125,6 +125,12 @@ loads it. Never paste, log, serialize, or place a registration token or bearer
 token in a resource URI, query string, command line, diagnostic error, or
 message body. Sanitize nonempty secret values before surfacing an error.
 
+Datacube and Primus use the exact Agent Mail project key `/home/antigravity`.
+This logical mailbox key is independent of the source checkout path and process
+working directory. Normalize a legacy case-only alias to the lowercase key
+before any mailbox operation; reject other project-key mismatches. Datacube's
+managed sender is `PurpleCanyon`, and Primus's is `RoseStone`.
+
 Use the deployed loopback endpoint from the active service configuration. Probe
 `/health/readiness` before assuming a transport is usable. The upstream default
 may differ from a managed deployment; do not hard-code a port or start/restart

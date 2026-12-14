@@ -32,7 +32,8 @@ class FakeResponse:
 
 
 class AgentMailAuthTests(unittest.TestCase):
-    def test_identity_loads_without_emitting_token(self) -> None:
+    @mock.patch.object(MODULE.socket, "gethostname", return_value="TestHost")
+    def test_identity_loads_without_emitting_token(self, _hostname: mock.Mock) -> None:
         with tempfile.TemporaryDirectory() as directory:
             identity_path = Path(directory) / "identity.env"
             identity_path.write_text(
@@ -51,6 +52,65 @@ class AgentMailAuthTests(unittest.TestCase):
         self.assertEqual(identity["AGENT_MAIL_AGENT"], "BlueLake")
         self.assertEqual(identity["_token"], "secret-token")
 
+    @mock.patch.object(MODULE.socket, "gethostname", return_value="Datacube-254.localdomain")
+    def test_datacube_identity_normalizes_case_only_project_alias(self, _hostname: mock.Mock) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            identity_path = Path(directory) / "identity.env"
+            identity_path.write_text(
+                "\n".join(
+                    (
+                        'export AGENT_MAIL_PROJECT="/home/Antigravity"',
+                        'export AGENT_MAIL_AGENT="purplecanyon"',
+                        'export AGENT_MAIL_REGISTRATION_TOKEN="secret-token"',
+                        'export AGENT_MAIL_URL="http://127.0.0.1:8766/api/"',
+                    )
+                ),
+                encoding="utf-8",
+            )
+            identity_path.chmod(0o660)
+            identity = MODULE._load_identity(identity_path)
+        self.assertEqual(identity["AGENT_MAIL_PROJECT"], "/home/antigravity")
+        self.assertEqual(identity["AGENT_MAIL_AGENT"], "PurpleCanyon")
+
+    @mock.patch.object(MODULE.socket, "gethostname", return_value="Datacube-254.localdomain")
+    def test_datacube_identity_rejects_wrong_project(self, _hostname: mock.Mock) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            identity_path = Path(directory) / "identity.env"
+            identity_path.write_text(
+                "\n".join(
+                    (
+                        'export AGENT_MAIL_PROJECT="/tmp/other-project"',
+                        'export AGENT_MAIL_AGENT="PurpleCanyon"',
+                        'export AGENT_MAIL_REGISTRATION_TOKEN="secret-token"',
+                        'export AGENT_MAIL_URL="http://127.0.0.1:8766/api/"',
+                    )
+                ),
+                encoding="utf-8",
+            )
+            identity_path.chmod(0o660)
+            with self.assertRaisesRegex(MODULE.AgentMailAuthError, "canonical host project"):
+                MODULE._load_identity(identity_path)
+
+    @mock.patch.object(MODULE.socket, "gethostname", return_value="Primus.localdomain")
+    def test_primus_identity_normalizes_to_its_registered_sender(self, _hostname: mock.Mock) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            identity_path = Path(directory) / "identity.env"
+            identity_path.write_text(
+                "\n".join(
+                    (
+                        'export AGENT_MAIL_PROJECT="/home/antigravity"',
+                        'export AGENT_MAIL_AGENT="RoseStone"',
+                        'export AGENT_MAIL_REGISTRATION_TOKEN="secret-token"',
+                        'export AGENT_MAIL_URL="http://127.0.0.1:8766/api/"',
+                    )
+                ),
+                encoding="utf-8",
+            )
+            identity_path.chmod(0o660)
+            identity = MODULE._load_identity(identity_path)
+        self.assertEqual(identity["AGENT_MAIL_PROJECT"], "/home/antigravity")
+        self.assertEqual(identity["AGENT_MAIL_AGENT"], "RoseStone")
+
     def test_non_loopback_endpoint_is_rejected(self) -> None:
         with self.assertRaises(MODULE.AgentMailAuthError):
             MODULE._require_loopback_api("https://example.invalid/api/")
@@ -61,6 +121,7 @@ class AgentMailAuthTests(unittest.TestCase):
 
     def test_agents_uses_the_active_project_slug(self) -> None:
         self.assertEqual(MODULE._parse_args(["agents"]).operation, "agents")
+        self.assertEqual(MODULE._project_slug("/home/antigravity"), "home-antigravity")
         self.assertEqual(MODULE._project_slug("/home/Antigravity"), "home-antigravity")
 
     def test_contacts_is_a_read_only_operation(self) -> None:

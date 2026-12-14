@@ -34,6 +34,11 @@ _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _DEFAULT_DATACUBE_IDENTITY = Path(
     "/mnt/f/Production/antigravity/runtime/mcp_agent_mail.codex.identity.env"
 )
+_CANONICAL_PROJECT_KEY = "/home/antigravity"
+_CANONICAL_AGENT_BY_HOST = {
+    "datacube": "PurpleCanyon",
+    "primus": "RoseStone",
+}
 
 
 class AgentMailAuthError(RuntimeError):
@@ -93,6 +98,23 @@ def _load_identity(path: Path) -> dict[str, str]:
         raise AgentMailAuthError("managed Agent Mail identity is incomplete")
     if not identity.get("AGENT_MAIL_URL"):
         raise AgentMailAuthError("managed Agent Mail endpoint is missing")
+
+    host = socket.gethostname().split(".", 1)[0].lower()
+    expected_agent = next(
+        (agent for host_prefix, agent in _CANONICAL_AGENT_BY_HOST.items() if host.startswith(host_prefix)),
+        None,
+    )
+    if expected_agent is not None:
+        project_key = identity["AGENT_MAIL_PROJECT"]
+        if project_key.casefold() != _CANONICAL_PROJECT_KEY.casefold():
+            raise AgentMailAuthError("managed Agent Mail project does not match the canonical host project")
+        if identity["AGENT_MAIL_AGENT"].casefold() != expected_agent.casefold():
+            raise AgentMailAuthError("managed Agent Mail sender does not match the canonical host identity")
+        # Case-only legacy values still address the existing slug. Normalize
+        # the request in memory so they cannot perpetuate a second spelling.
+        identity["AGENT_MAIL_PROJECT"] = _CANONICAL_PROJECT_KEY
+        identity["AGENT_MAIL_AGENT"] = expected_agent
+
     identity["_token"] = token
     return identity
 
