@@ -9,6 +9,8 @@ single consolidated report suitable for local code-review use.
 from __future__ import annotations
 
 import argparse
+import atexit
+import fcntl
 import logging
 from primus_inference_mode import (
     CANONICAL_LOCAL_MODEL,
@@ -27,6 +29,7 @@ import json
 import os
 import re
 import socket
+import stat
 import subprocess
 import tempfile
 import sys
@@ -46,6 +49,7 @@ LOGGER = logging.getLogger(__name__)
 
 _COMMON_MCP_CLIENT: Any | None = None
 _COMMON_MCP_CLIENT_LOCK = threading.RLock()
+_PENDING_TEMP_EVIDENCE_CLEANUPS: dict[str, dict[str, Any]] = {}
 
 
 RUNTIME_ROOT = Path(os.getenv("PRIMUS_RED_TEAM_GATE_ROOT", Path(__file__).resolve().parent.parent))
@@ -82,10 +86,12 @@ TEMP_EVIDENCE_CHUNK_PAYLOAD_MAX_CHARS = 48_000
 TEMP_EVIDENCE_CHUNK_PAYLOAD_MAX_UTF8_BYTES = 48_000
 TEMP_EVIDENCE_STORE_MAX_CHARS = 120_000
 TEMP_EVIDENCE_STORE_MAX_UTF8_BYTES = 120_000
-# A complete source packet can legitimately exceed sixteen 48k records. Keep
-# the manifest bounded, but large enough for the current multi-repository gate
-# packet (~52 chunks) so source-complete review does not fail before dispatch.
-MAX_TEMP_EVIDENCE_CHUNKS = 64
+# Source-complete multi-repository review packets can exceed 64 records. The
+# current source-complete Agent Mail plus Gate review packet is about 5.15 MB
+# and needs 108 48k chunks. Keep a bounded 128-chunk ceiling so the packet is
+# transportable with room for evidence
+# metadata, while oversized packets still fail before any Memory Fabric write.
+MAX_TEMP_EVIDENCE_CHUNKS = 128
 TEMP_EVIDENCE_CHUNK_MANIFEST_SCHEMA = "temporary_review_evidence_chunk_manifest_v2"
 TEMP_EVIDENCE_CHUNK_ENVELOPE_SCHEMA = "temporary_review_evidence_chunk_v1"
 # A pointer is not reviewer access by itself. Hydrate every bounded source page
@@ -171,57 +177,53 @@ class _RejectReviewPreflightRedirects(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "review preflight redirect refused", headers, fp)
 
 
-def validate_local_router_review_count_interface() -> dict[str, Any]:
-    """Probe the exact-count capability without sending source or generating text."""
-    url = LOCAL_ROUTER_BASE_URL + "/chat/completions/count_tokens"
-    payload = {
-        "model": CANONICAL_LOCAL_MODEL,
-        "messages": [{"role": "user", "content": "Red-Team Gate capability preflight"}],
-        "max_tokens": 16,
-        "chat_template_kwargs": {"enable_thinking": False},
-    }
+def validate_local_router_model_check_interface() -> dict[str, Any]:
+    """Probe the router's supported read-only model check before evidence writes."""
+    parsed = urlparse(LOCAL_ROUTER_BASE_URL)
+    url = f"{parsed.scheme}://{parsed.netloc}/internal/model-check"
     request = urllib.request.Request(
         url,
-        data=json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Accept": "application/json",
-                 "X-Inference-Route": "local", "X-Inference-Require-Full-Prompt": "true"},
-        method="POST",
+        headers={"Accept": "application/json"},
+        method="GET",
     )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RejectReviewPreflightRedirects())
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _RejectReviewPreflightRedirects()
+    )
     try:
         with opener.open(request, timeout=5.0) as response:
             status = response.getcode()
-            headers = {str(k).lower(): str(v) for k, v in response.headers.items()}
             body = response.read(16_385)
     except urllib.error.HTTPError as exc:
-        raise ValueError(f"local router count interface returned HTTP {exc.code}") from exc
+        raise ValueError(f"local router model-check returned HTTP {exc.code}") from exc
     except (OSError, ValueError) as exc:
-        raise ValueError(f"local router count interface unavailable: {type(exc).__name__}") from exc
+        raise ValueError(f"local router model-check unavailable: {type(exc).__name__}") from exc
     if status != 200 or len(body) > 16_384:
-        raise ValueError("local router count interface returned an invalid or oversized response")
+        raise ValueError("local router model-check returned an invalid or oversized response")
     try:
-        counted = json.loads(body)
+        checked = json.loads(body)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError("local router count interface returned invalid JSON") from exc
-    if not isinstance(counted, dict):
-        raise ValueError("local router count interface returned a non-object response")
-    binding = counted.get("binding_token")
+        raise ValueError("local router model-check returned invalid JSON") from exc
+    if not isinstance(checked, dict):
+        raise ValueError("local router model-check returned a non-object response")
+    physical_model = checked.get("physical_worker_model")
     if (
-        headers.get("x-inference-route") != "worker"
-        or headers.get("x-inference-adapter-id") != "primus-inference-router"
-        or headers.get("x-inference-adapter-version") != "router-contract-v1"
-        or headers.get("x-inference-cloud-required", "").lower() == "true"
-        or headers.get("x-inference-direct-backend", "").lower() == "true"
-        or counted.get("count_scope") != "next_worker_dispatch"
-        or not isinstance(binding, str) or len(binding) > 4096
-        or re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", binding) is None
-        or type(counted.get("prompt_tokens")) is not int or counted["prompt_tokens"] <= 0
-        or type(counted.get("max_completion_tokens")) is not int
-        or counted["max_completion_tokens"] != 16
+        checked.get("status") != "ok"
+        or checked.get("route_mode") != "local_router_fail_loud"
+        or checked.get("route_scope") != "general"
+        or checked.get("worker_model") != CANONICAL_LOCAL_MODEL
+        or not isinstance(physical_model, str)
+        or not physical_model.strip()
+        or type(checked.get("upstream_status")) is not int
+        or checked["upstream_status"] != 200
     ):
-        raise ValueError("local router count interface attestation is missing or invalid")
-    # The binding is scoped to this probe and is never returned or persisted.
-    return {"status": "available", "count_scope": "next_worker_dispatch"}
+        raise ValueError("local router model-check attestation is missing or invalid")
+    return {
+        "status": "available",
+        "route_mode": checked["route_mode"],
+        "route_scope": checked["route_scope"],
+        "model_alias": checked["worker_model"],
+        "physical_worker_model": physical_model,
+    }
 
 
 def validate_local_router_token_capacity(requested_budgets: list[int]) -> dict[str, Any]:
@@ -459,6 +461,43 @@ def write_json(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def acquire_temporary_evidence_run_lock() -> tuple[int, str]:
+    """Serialize same-host runs that may reuse and later purge one exact pointer."""
+    path = Path("/tmp/primus-general-code-review-temporary-evidence.lock")
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    if nofollow is None:
+        raise RuntimeError("temporary evidence run lock requires O_NOFOLLOW support")
+    fd = os.open(
+        path,
+        os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | nofollow,
+        0o600,
+    )
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise RuntimeError("temporary evidence run lock is not a regular file owned by this runner")
+        os.fchmod(fd, 0o600)
+        # Intentionally wait for the active owner. A slow healthy review is not
+        # terminated by a clock-based lock timeout.
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.ftruncate(fd, 0)
+        os.write(fd, f"pid={os.getpid()} acquired_utc={datetime.now(timezone.utc).isoformat()}\n".encode())
+        os.fsync(fd)
+        return fd, str(path)
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def release_temporary_evidence_run_lock(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def runtime_prompt_from_doc(prompt_doc: str) -> str:
     match = re.search(r"```text\s*(.*?)\s*```", prompt_doc, flags=re.DOTALL | re.IGNORECASE)
     if match:
@@ -536,6 +575,7 @@ CHECKER_PACKET_KEYS = (
 CHECKER_SCOPE = "primus-general-code-review"
 SOLID_SNAKE_LANE_ID = "solid_snake_hidden_path_reliability"
 SOLID_SNAKE_PACKET_LIMIT = 12 * 1024
+SOLID_SNAKE_FOCUS_SCHEMA = "red-team-gate-solid-snake-focus-v1"
 
 ACTIONABILITY_CONTRACT = """Red-Team Gate actionability contract:
 Adversarial review exists only to improve the overall job, processes, and
@@ -997,13 +1037,26 @@ def compact_tests_evidence(value: Any, max_chars: int) -> Any:
 
 
 def compact_evidence_ledger(value: Any, max_chars: int) -> list[dict[str, Any]]:
-    """Preserve every typed evidence row while bounding its prose fields."""
+    """Preserve complete typed evidence or fail closed when it cannot fit."""
     if not isinstance(value, list):
         raise ValueError("EVIDENCE must be a list for reviewer transport")
+    if type(max_chars) is not int or max_chars < 0:
+        raise ValueError("EVIDENCE bound must be a non-negative integer")
     rows: list[dict[str, Any]] = []
+    allowed_fields = {
+        "id", "criterion_id", "status", "test_or_locus", "input_boundary",
+        "observed_outcome", "artifact_ref", "blocker", "no_claim", "provenance",
+    }
+    prose_fields = {"test_or_locus", "input_boundary", "observed_outcome", "blocker"}
     for item in value:
         if not isinstance(item, dict):
             raise ValueError("EVIDENCE contains a non-object row")
+        unknown_fields = set(item) - allowed_fields
+        if unknown_fields:
+            raise ValueError(
+                "EVIDENCE contains unsupported fields; refusing to drop them: "
+                + ", ".join(sorted(str(field) for field in unknown_fields))
+            )
         row: dict[str, Any] = {}
         for field in (
             "id",
@@ -1015,64 +1068,36 @@ def compact_evidence_ledger(value: Any, max_chars: int) -> list[dict[str, Any]]:
             "artifact_ref",
             "blocker",
             "no_claim",
+            "provenance",
         ):
             if field not in item:
                 continue
             value_item = item[field]
             if isinstance(value_item, str):
-                row[field] = value_item
+                # Only narrative whitespace is normalized. Truncating a test
+                # boundary or observed outcome can turn incomplete evidence
+                # into an apparently complete pass.
+                row[field] = (
+                    " ".join(value_item.split())
+                    if field in prose_fields
+                    else value_item
+                )
+            elif field == "provenance" and isinstance(value_item, dict):
+                # Provenance contains typed source selectors, byte bounds and
+                # digests. Preserve the complete object; never stringify or
+                # abbreviate it to make a lane budget appear to fit.
+                row[field] = deep_copy_json(value_item)
             elif isinstance(value_item, (bool, int, float)) or value_item is None:
                 row[field] = value_item
             else:
-                row[field] = compact_text(str(value_item), 120)
+                raise ValueError(f"EVIDENCE field {field!r} must be a scalar value")
         rows.append(row)
-
-    def bounded(limit: int) -> list[dict[str, Any]]:
-        result: list[dict[str, Any]] = []
-        for row in rows:
-            compacted: dict[str, Any] = {}
-            for field in (
-                "id",
-                "criterion_id",
-                "status",
-                "test_or_locus",
-                "observed_outcome",
-                "artifact_ref",
-                "blocker",
-                "no_claim",
-            ):
-                if field not in row:
-                    continue
-                value_item = row[field]
-                if isinstance(value_item, str):
-                    # Typed identity fields must remain exact. An abbreviated
-                    # artifact path cannot be independently verified.
-                    if field in {"id", "criterion_id", "status", "artifact_ref"}:
-                        compacted[field] = value_item
-                    else:
-                        compacted[field] = compact_evidence_excerpt(value_item, limit)
-                else:
-                    compacted[field] = value_item
-            result.append(compacted)
-        return result
-
-    for limit in (180, 120, 80, 56, 36):
-        candidate = bounded(limit)
-        if len(json.dumps(candidate, ensure_ascii=True, sort_keys=True, separators=(",", ":"))) <= max_chars:
-            return candidate
-    # Keep typed identity fields even for an unusually tight caller bound, but
-    # never exceed that bound. An impossible bound is an evidence blocker.
-    minimal = [
-        {
-            field: row[field]
-            for field in ("id", "criterion_id", "status", "artifact_ref")
-            if field in row
-        }
-        for row in rows
-    ]
-    if len(json.dumps(minimal, ensure_ascii=True, sort_keys=True, separators=(",", ":"))) <= max_chars:
-        return minimal
-    raise ValueError("typed evidence ledger cannot fit the requested bound without losing identity fields")
+    serialized = json.dumps(rows, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    if len(serialized) > max_chars:
+        raise ValueError(
+            "complete typed evidence ledger exceeds the requested bound; refusing to truncate or omit evidence"
+        )
+    return rows
 
 
 def full_artifacts_transport_attestation(packet: dict[str, Any]) -> dict[str, Any] | None:
@@ -1243,6 +1268,39 @@ def validate_source_review_page_delivery(packet: dict[str, Any]) -> None:
         or page.get("byte_end") != delivery.get("byte_end")
     ):
         raise ValueError("SOURCE_PAGES page metadata does not match SOURCE_DELIVERY")
+    if delivery.get("source_file_sha256_full") not in (None, page.get("file_sha256_full")):
+        raise ValueError("SOURCE_DELIVERY full-file digest does not match its source page")
+    path_index_fields = (
+        "changed_path_index_count",
+        "changed_path_index_sha256",
+        "changed_path_index_order",
+    )
+    if any(key in delivery for key in path_index_fields):
+        paths = _source_paths_from_diff(packet.get("DIFF_OR_FILES"))
+        actual_paths_digest = hashlib.sha256(
+            json.dumps(paths, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        if (
+            delivery.get("changed_path_index_order") != "DIFF_OR_FILES"
+            or type(delivery.get("changed_path_index_count")) is not int
+            or delivery.get("changed_path_index_count") != len(paths)
+            or not paths
+            or len(paths) != len(set(paths))
+            or delivery.get("changed_path_index_sha256") != actual_paths_digest
+        ):
+            raise ValueError("SOURCE_DELIVERY changed-path index does not match its changed paths")
+    if delivery.get("source_file_role") is not None:
+        paths = _source_paths_from_diff(packet.get("DIFF_OR_FILES"))
+        role = delivery.get("source_file_role")
+        if (
+            role not in {"changed", "supporting"}
+            or delivery.get("source_file_role_basis") != "verified_artifact_manifest_vs_changed_path_index"
+            or (role == "changed") != (page.get("path") in paths)
+            or type(delivery.get("source_artifact_count")) is not int
+            or delivery["source_artifact_count"] < len(paths)
+            or re.fullmatch(r"[0-9a-f]{64}", str(delivery.get("source_artifact_manifest_sha256") or "")) is None
+        ):
+            raise ValueError("SOURCE_DELIVERY source-file role is inconsistent with the changed-path index")
     content = page["content"]
     if (
         hashlib.sha256(content.encode("utf-8")).hexdigest() != page["page_sha256_full"]
@@ -1759,6 +1817,7 @@ def _attach_source_review_page(
     if not memory_id or not source_packet_sha256:
         raise RuntimeError("cannot attach a source page without an exact verified pointer")
     page = deep_copy_json(source_page)
+    candidate.pop("SOURCE_FILE_SAMPLES", None)
     scoped_paths = set(_source_paths_from_diff(candidate.get("DIFF_OR_FILES")))
     if source_samples and scoped_paths:
         # FULL_ARTIFACTS may intentionally contain the complete candidate
@@ -1822,7 +1881,46 @@ def _attach_source_review_page(
             raise RuntimeError(
                 "pointer-backed source delivery lacks a full digest for every sampled path"
             )
-    candidate["SOURCE_DELIVERY"] = {
+    if not isinstance(transport, dict):
+        raise RuntimeError("pointer-backed source delivery lacks its verified artifact manifest")
+    artifact_refs = transport.get("artifact_refs")
+    artifact_digests = transport.get("file_sha256_full")
+    if (
+        not isinstance(artifact_refs, list)
+        or not isinstance(artifact_digests, list)
+        or len(artifact_refs) != len(artifact_digests)
+        or not artifact_refs
+        or any(not isinstance(path, str) or not path for path in artifact_refs)
+        or any(re.fullmatch(r"[0-9a-f]{64}", str(digest)) is None for digest in artifact_digests)
+    ):
+        raise RuntimeError("pointer-backed source delivery has an invalid artifact manifest")
+    support_refs = (
+        candidate.get("PROVENANCE", {}).get("supporting_artifact_refs", [])
+        if isinstance(candidate.get("PROVENANCE"), dict)
+        else []
+    )
+    changed_paths = _source_paths_from_diff(candidate.get("DIFF_OR_FILES"))
+    if not isinstance(support_refs, list):
+        raise RuntimeError("pointer-backed source delivery has invalid supporting artifact refs")
+    artifact_path_set = set(artifact_refs)
+    changed_path_set = set(changed_paths)
+    support_path_set = {str(path).strip() for path in support_refs}
+    if (
+        len(artifact_path_set) != len(artifact_refs)
+        or not changed_path_set.issubset(artifact_path_set)
+        or support_path_set != artifact_path_set - changed_path_set
+        or page["path"] not in artifact_path_set
+    ):
+        raise RuntimeError("pointer-backed source delivery changed/support roles do not cover the manifest")
+    artifact_manifest = [
+        {"path": path, "sha256": digest}
+        for path, digest in zip(artifact_refs, artifact_digests)
+    ]
+    artifact_manifest_sha256 = hashlib.sha256(
+        json.dumps(artifact_manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    page_role = "changed" if page["path"] in changed_path_set else "supporting"
+    delivery = {
         "schema": SOURCE_REVIEW_PAGE_SCHEMA,
         "transport": "pointer_hydrated_source_page",
         "parent_memory_id": memory_id,
@@ -1838,21 +1936,39 @@ def _attach_source_review_page(
         "reviewer_receipt": True,
         "complete_source_bytes_verified": True,
         "continuation_protocol": "verified_pointer_page_receipts",
-        "file_sample_coverage": "all_changed_files",
-        "file_sample_count": len(source_samples or []),
-        "file_sample_bytes_per_file": SOURCE_FILE_SAMPLE_MAX_BYTES,
-        "file_sample_total_bytes": sum(
-            len(str(item.get("sample") or "").encode("utf-8"))
-            for item in source_samples or []
-        ),
-        "file_sample_coverage_sha256": source_samples_sha256,
-        "file_sample_bytes_sha256": sample_bytes_sha256,
-        "file_sample_paths_sha256": sample_paths_sha256,
-        "file_sample_order": "DIFF_OR_FILES.complete_index_order",
-        "file_sha256_full": full_file_digests,
-        "file_sha256_full_order": "SOURCE_FILE_SAMPLES.path_order",
+        "source_file_sha256_full": page["file_sha256_full"],
+        "changed_path_index_count": len(changed_paths),
+        "changed_path_index_sha256": hashlib.sha256(
+            json.dumps(
+                changed_paths,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest(),
+        "changed_path_index_order": "DIFF_OR_FILES",
+        "source_file_role": page_role,
+        "source_file_role_basis": "verified_artifact_manifest_vs_changed_path_index",
+        "source_artifact_count": len(artifact_refs),
+        "source_artifact_manifest_sha256": artifact_manifest_sha256,
         "lane_id": lane_id,
     }
+    if source_samples:
+        delivery.update({
+            "file_sample_coverage": "all_changed_files",
+            "file_sample_count": len(source_samples),
+            "file_sample_bytes_per_file": SOURCE_FILE_SAMPLE_MAX_BYTES,
+            "file_sample_total_bytes": sum(
+                len(str(item.get("sample") or "").encode("utf-8"))
+                for item in source_samples
+            ),
+            "file_sample_coverage_sha256": source_samples_sha256,
+            "file_sample_bytes_sha256": sample_bytes_sha256,
+            "file_sample_paths_sha256": sample_paths_sha256,
+            "file_sample_order": "DIFF_OR_FILES.complete_index_order",
+            "file_sha256_full": full_file_digests,
+            "file_sha256_full_order": "SOURCE_FILE_SAMPLES.path_order",
+        })
+    candidate["SOURCE_DELIVERY"] = delivery
     return candidate
 
 
@@ -2161,6 +2277,16 @@ def compact_packet_section_for_key(key: str, value: Any, max_chars: int) -> Any:
                     for field in ("transport", "complete_bytes_stored", "inline_bytes_in_lane")
                     if field in transport
                 }
+            source_delivery = compacted.get("source_delivery")
+            if isinstance(source_delivery, dict):
+                # Inline source bytes remain in SOURCE_ARTIFACTS, so their
+                # byte-bound delivery attestation must remain in the same
+                # child packet even when the optional provenance budget is
+                # exceeded. Dropping it makes valid bytes unverifiable and
+                # causes the child validator to reject an otherwise complete
+                # packet. Preserve the proof losslessly; outer packet sizing
+                # will fail closed if it cannot fit.
+                minimal["source_delivery"] = deep_copy_json(source_delivery)
             pointer = value.get("temporary_evidence_pointer")
             if isinstance(pointer, dict):
                 minimal["temporary_evidence_pointer"] = {
@@ -3019,18 +3145,13 @@ def _refresh_memory_gateway_session() -> None:
                     source_runner="primus-general-code-review"
                 )
             client = _COMMON_MCP_CLIENT
-            response = client.call_gateway_tool(
-                "gateway_list_tools",
-                {
-                    "upstream": "antigravity_local",
-                    "query": "memory",
-                    "include_schema": False,
-                },
+            status_response = client.call_gateway_tool("gateway_status", {})
+            status_payload = _unwrap_memory_tool_payload(
+                client.extract_payload(status_response)
             )
-            payload = _unwrap_memory_tool_payload(client.extract_payload(response))
-            if not isinstance(payload, dict) or payload.get("status") != "ok":
-                raise RuntimeError(f"gateway readiness returned {payload!r}")
-            upstreams = payload.get("upstreams")
+            if not isinstance(status_payload, dict):
+                raise RuntimeError("gateway_status returned a non-object payload")
+            upstreams = status_payload.get("upstreams")
             matching = [
                 item
                 for item in upstreams
@@ -3040,6 +3161,32 @@ def _refresh_memory_gateway_session() -> None:
             if len(matching) != 1 or matching[0].get("connected") is not True:
                 raise RuntimeError(
                     "required antigravity_local upstream is not connected"
+                )
+            tools_response = client.call_gateway_tool(
+                "gateway_list_tools",
+                {
+                    "upstream": "antigravity_local",
+                    "query": "memory",
+                    "include_schema": False,
+                },
+            )
+            tools_payload = _unwrap_memory_tool_payload(
+                client.extract_payload(tools_response)
+            )
+            if not isinstance(tools_payload, dict) or tools_payload.get("status") != "ok":
+                raise RuntimeError("antigravity_local memory tool discovery failed")
+            tools = tools_payload.get("tools")
+            tool_names = {
+                str(item.get("name") or "").strip()
+                for item in tools
+                if isinstance(item, dict)
+            } if isinstance(tools, list) else set()
+            required_tools = {"memory_store", "memory_write_async_status", "memory_retrieve"}
+            missing_tools = sorted(required_tools - tool_names)
+            if missing_tools:
+                raise RuntimeError(
+                    "antigravity_local is missing required Memory Fabric tools: "
+                    + ", ".join(missing_tools)
                 )
         except Exception as exc:
             if _COMMON_MCP_CLIENT is client:
@@ -3184,7 +3331,7 @@ def _write_temporary_evidence_via_async_mcp(
         if job_id:
             try:
                 terminal_receipt = _common_mcp_memory_call(
-                    "memory_job_status",
+                    "memory_write_async_status",
                     {"job_id": job_id},
                 )
                 terminal_status = str(
@@ -3207,7 +3354,7 @@ def _write_temporary_evidence_via_async_mcp(
 
     while True:
         status_payload = _common_mcp_memory_call(
-            "memory_job_status",
+            "memory_write_async_status",
             {"job_id": job_id},
         )
         status = str(status_payload.get("status") or "").strip().lower()
@@ -3749,7 +3896,9 @@ def _reconcile_terminal_temporary_evidence_write(
             last_observation = str(reconcile_error)
             if observation < observation_limit:
                 try:
-                    receipt = _common_mcp_memory_call("memory_job_status", {"job_id": job_id})
+                    receipt = _common_mcp_memory_call(
+                        "memory_write_async_status", {"job_id": job_id}
+                    )
                     status = str(receipt.get("status") or "unknown").strip().lower()
                     last_observation = f"{last_observation}; receipt_status={status}"
                 except RuntimeError as receipt_error:
@@ -4170,7 +4319,7 @@ def write_temporary_evidence_record(packet: dict[str, Any]) -> dict[str, Any]:
     if existing is not None:
         if not existing.get("purge_after_utc"):
             raise RuntimeError("Memory Fabric evidence reconciliation found no purge_after_utc")
-        return existing
+        return {**existing, "created_by_current_run": False}
     changed_files = extract_changed_paths(packet.get("DIFF_OR_FILES", ""))
     source_runner, repo_or_system = temporary_evidence_source_metadata(packet)
     metadata = {
@@ -4194,11 +4343,42 @@ def write_temporary_evidence_record(packet: dict[str, Any]) -> dict[str, Any]:
         "observed_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
     if len(chunks) > 1:
-        return _write_chunked_temporary_evidence_record(
-            content=content,
-            metadata=metadata,
-            review_packet_id=review_packet_id,
-        )
+        try:
+            pointer = _write_chunked_temporary_evidence_record(
+                content=content,
+                metadata=metadata,
+                review_packet_id=review_packet_id,
+            )
+        except MemoryFabricPartialEvidenceError as exc:
+            if exc.child_refs:
+                try:
+                    deleted_ids = purge_partial_temporary_evidence(
+                        [dict(reference) for reference in exc.child_refs],
+                        max_records=MAX_TEMP_EVIDENCE_CHUNKS,
+                    )
+                except Exception as cleanup_error:
+                    raise MemoryFabricPartialEvidenceError(
+                        child_refs=[dict(reference) for reference in exc.child_refs],
+                        purge_after_utc=exc.purge_after_utc,
+                        detail=(
+                            f"{exc}; bounded partial-child cleanup failed: "
+                            f"{type(cleanup_error).__name__}: {cleanup_error}"
+                        ),
+                    ) from exc
+                expected_ids = {str(reference.get("memory_id") or "") for reference in exc.child_refs}
+                if set(deleted_ids) != expected_ids:
+                    raise MemoryFabricPartialEvidenceError(
+                        child_refs=[dict(reference) for reference in exc.child_refs],
+                        purge_after_utc=exc.purge_after_utc,
+                        detail=f"{exc}; partial-child cleanup returned an incomplete exact-id set",
+                    ) from exc
+                raise MemoryFabricPartialEvidenceError(
+                    child_refs=[dict(reference) for reference in exc.child_refs],
+                    purge_after_utc=exc.purge_after_utc,
+                    detail=f"{exc}; verified bounded cleanup removed all {len(expected_ids)} partial children",
+                ) from exc
+            raise
+        return {**pointer, "created_by_current_run": True}
     def write_and_verify(idempotency_key: str) -> dict[str, Any]:
         memory_id, entry_id = _write_temporary_evidence_via_async_mcp(
             content=content,
@@ -4237,6 +4417,7 @@ def write_temporary_evidence_record(packet: dict[str, Any]) -> dict[str, Any]:
                 "query": review_packet_id or memory_id,
                 "force_exact": not bool(review_packet_id),
             },
+            "created_by_current_run": True,
         }
     try:
         return write_and_verify(packet_sha256)
@@ -4248,7 +4429,7 @@ def write_temporary_evidence_record(packet: dict[str, Any]) -> dict[str, Any]:
             lookup_queries=tuple(lookup_queries),
         )
         if reconciled is not None and reconciled.get("purge_after_utc"):
-            return reconciled
+            return {**reconciled, "created_by_current_run": False}
         if not write_error.retryable_transport_failure:
             raise RuntimeError(
                 "Memory Fabric temporary evidence write reached a non-retryable "
@@ -4274,7 +4455,7 @@ def write_temporary_evidence_record(packet: dict[str, Any]) -> dict[str, Any]:
                 lookup_queries=tuple(lookup_queries),
             )
             if reconciled is not None and reconciled.get("purge_after_utc"):
-                return reconciled
+                return {**reconciled, "created_by_current_run": False}
             raise RuntimeError(
                 "Memory Fabric temporary evidence write failed after one "
                 f"terminal transport repair attempt: {repair_error}"
@@ -4287,7 +4468,7 @@ def write_temporary_evidence_record(packet: dict[str, Any]) -> dict[str, Any]:
             lookup_queries=tuple(lookup_queries),
         )
         if reconciled is not None and reconciled.get("purge_after_utc"):
-            return reconciled
+            return {**reconciled, "created_by_current_run": False}
         raise RuntimeError(
             "Memory Fabric temporary evidence write is ambiguous and could not be reconciled; refusing a blind retry"
         ) from write_error
@@ -4407,20 +4588,39 @@ def verify_temporary_evidence_pointer(pointer: dict[str, Any]) -> None:
 
 
 def require_inline_grumpy_source(packet: dict[str, Any], max_review_chars: int) -> int:
-    """Fail before writes while Grumpy cannot independently review source pages."""
+    """Require exact source bytes before choosing inline or pointer transport."""
     provenance = packet.get("PROVENANCE") if isinstance(packet.get("PROVENANCE"), dict) else {}
-    if provenance.get("temporary_evidence_pointer") or provenance.get("require_temporary_evidence_pointer") is True:
-        raise ValueError("full gate cannot prove Grumpy source-page delivery for pointer-backed evidence")
-    if packet.get("FULL_ARTIFACTS") is None:
-        return max_review_chars
-    inline_chars = checker_user_content_chars(packet)
-    for budget in validated_review_budget_candidates(max_review_chars):
-        if inline_chars <= budget:
-            return budget
-    raise ValueError("full gate cannot prove Grumpy source-page delivery for oversized source artifacts")
+    artifacts = packet.get("FULL_ARTIFACTS")
+    if isinstance(artifacts, list) and artifacts:
+        attestation = full_artifacts_transport_attestation(packet)
+        if not isinstance(attestation, dict) or attestation.get("complete_bytes_stored") is not True:
+            raise ValueError("full gate cannot prove complete source bytes for Grumpy")
+        # Large complete artifacts are persisted and hydrated into verified
+        # per-page Grumpy packets later. Requiring the whole packet to fit here
+        # made that source-complete path unreachable before the pointer write.
+        return safe_review_chars(max_review_chars)
+
+    pointer = provenance.get("temporary_evidence_pointer")
+    if isinstance(pointer, dict):
+        # A resumed pointer may be the only source of the complete artifacts.
+        # Verify it now; main() hydrates and validates every source page before
+        # any reviewer is dispatched.
+        verify_temporary_evidence_pointer(pointer)
+        return safe_review_chars(max_review_chars)
+
+    if provenance.get("require_temporary_evidence_pointer") is True:
+        raise ValueError("temporary evidence pointer requires complete FULL_ARTIFACTS or a verified existing pointer")
+    if artifacts is None:
+        return safe_review_chars(max_review_chars)
+    raise ValueError("full gate cannot prove complete source bytes for Grumpy")
 
 
-def ensure_temporary_evidence_pointer(packet: dict[str, Any], max_review_chars: int) -> dict[str, Any]:
+def ensure_temporary_evidence_pointer(
+    packet: dict[str, Any],
+    max_review_chars: int,
+    *,
+    cleanup_receipt_path: Path | None = None,
+) -> dict[str, Any]:
     """Attach one verified full-evidence pointer when the lane needs compaction."""
     candidate = deep_copy_json(packet)
     provenance = candidate.get("PROVENANCE")
@@ -4488,10 +4688,16 @@ def ensure_temporary_evidence_pointer(packet: dict[str, Any], max_review_chars: 
     if pointer is not None:
         if not isinstance(pointer, dict):
             raise RuntimeError("temporary evidence pointer is not an object")
+        pointer = {**pointer, "created_by_current_run": False}
+        if cleanup_receipt_path is not None:
+            register_temporary_evidence_cleanup(pointer, cleanup_receipt_path)
         verify_temporary_evidence_pointer(pointer)
+        provenance["temporary_evidence_pointer"] = pointer
         provenance["pointer_verified"] = True
         return candidate
     pointer = write_temporary_evidence_record(candidate)
+    if cleanup_receipt_path is not None:
+        register_temporary_evidence_cleanup(pointer, cleanup_receipt_path)
     # The writer is a trust boundary: never carry a returned ID into a compact
     # lane until the exact record, digests, and retention metadata have been
     # revalidated on the read path.
@@ -4500,6 +4706,78 @@ def ensure_temporary_evidence_pointer(packet: dict[str, Any], max_review_chars: 
     provenance["temporary_evidence_pointer_required"] = True
     provenance["pointer_verified"] = True
     return candidate
+
+
+def _assert_temporary_evidence_record_absent(
+    memory_id: str,
+    entry_id: str,
+) -> None:
+    """Require complete exact absence from both REST and MCP read planes."""
+    queries = list(dict.fromkeys(
+        value for value in (str(memory_id or "").strip(), str(entry_id or "").strip())
+        if value
+    ))
+    if not queries:
+        raise ValueError("temporary evidence cleanup requires an exact memory or entry id")
+
+    for query in queries:
+        response = _memory_api_json(
+            "/search",
+            {"query": query, "limit": 10, "user_id": "global", "force_exact": True},
+        )
+        results = _validated_exact_results(
+            response, subject=f"Memory Fabric post-delete REST check for {query}"
+        )
+        for item in results:
+            if _exact_projection_identity(
+                item,
+                requested_id=query,
+                subject=f"Memory Fabric post-delete REST check for {query}",
+            ) is not None:
+                raise RuntimeError(f"Memory Fabric cleanup still finds {query} through REST")
+
+    for query in queries:
+        response = _common_mcp_memory_call(
+            "memory_retrieve",
+            {"query": query, "top_k": 20, "user_id": "global", "force_exact": True},
+        )
+        results = _validated_exact_results(
+            response, subject=f"Memory Fabric post-delete MCP check for {query}"
+        )
+        for item in results:
+            if _exact_projection_identity(
+                item,
+                requested_id=query,
+                subject=f"Memory Fabric post-delete MCP check for {query}",
+            ) is not None:
+                raise RuntimeError(f"Memory Fabric cleanup still finds {query} through MCP")
+
+
+def _delete_temporary_evidence_record(
+    *,
+    memory_id: str,
+    entry_id: str,
+    reason: str,
+) -> None:
+    """Delete a verified temporary record through the live Memory Fabric API."""
+    response = _memory_api_json(
+        "/memory/delete",
+        {
+            "memory_id": memory_id,
+            "entry_id": entry_id,
+            "user_id": "global",
+            "reason": reason,
+            "origin_tool": "primus-general-code-review",
+        },
+    )
+    result = response.get("result") if isinstance(response.get("result"), dict) else response
+    if result.get("deleted") is not True or result.get("found") is not True:
+        raise RuntimeError(
+            f"Memory Fabric API cleanup did not confirm deletion of {memory_id}: "
+            f"status={result.get('status')!r} found={result.get('found')!r} "
+            f"deleted={result.get('deleted')!r}"
+        )
+    _assert_temporary_evidence_record_absent(memory_id, entry_id)
 
 
 def purge_temporary_evidence_pointers(
@@ -4540,32 +4818,11 @@ def purge_temporary_evidence_pointers(
     for reference in records:
         memory_id = reference["memory_id"]
         entry_id = reference["entry_id"]
-        # Temporary-review pointers identify SimpleMem raw entries. The REST
-        # mutation projection can report them missing while MCP exact lookup
-        # still proves they exist, so delete through the same MCP plane used
-        # for the required post-delete verification.
-        response = _common_mcp_memory_call(
-            "memory_delete",
-            {
-                "memory_id": memory_id,
-                "entry_id": entry_id,
-                "user_id": "global",
-                "reason": "temporary review evidence no longer needed",
-                "origin_tool": "primus-general-code-review",
-            },
+        _delete_temporary_evidence_record(
+            memory_id=memory_id,
+            entry_id=entry_id,
+            reason="temporary review evidence no longer needed",
         )
-        result = response.get("result") if isinstance(response.get("result"), dict) else response
-        # Fail closed: only explicit deleted=true and found=true are accepted.
-        if result.get("deleted") is not True or result.get("found") is not True:
-            raise RuntimeError(f"Memory Fabric MCP cleanup did not delete {memory_id}")
-        # Re-read through MCP so REST projection drift cannot fake cleanup success.
-        try:
-            _memory_exact_result(memory_id)
-        except RuntimeError as exc:
-            if "did not find" not in str(exc):
-                raise
-        else:
-            raise RuntimeError(f"Memory Fabric cleanup verification still finds {memory_id}")
         deleted.append(memory_id)
     return deleted
 
@@ -4653,28 +4910,172 @@ def purge_partial_temporary_evidence(
     deleted: list[str] = []
     for reference in records:
         memory_id = reference["memory_id"]
-        response = _common_mcp_memory_call(
-            "memory_delete",
-            {
-                "memory_id": memory_id,
-                "entry_id": reference["entry_id"],
-                "user_id": "global",
-                "reason": "partial temporary review evidence no longer needed",
-                "origin_tool": "primus-general-code-review",
-            },
+        _delete_temporary_evidence_record(
+            memory_id=memory_id,
+            entry_id=reference["entry_id"],
+            reason="partial temporary review evidence no longer needed",
         )
-        result = response.get("result") if isinstance(response.get("result"), dict) else response
-        if result.get("deleted") is not True or result.get("found") is not True:
-            raise RuntimeError(f"Memory Fabric partial cleanup did not delete {memory_id}")
-        try:
-            _memory_exact_result(memory_id)
-        except RuntimeError as exc:
-            if "did not find" not in str(exc):
-                raise
-        else:
-            raise RuntimeError(f"Memory Fabric partial cleanup still finds {memory_id}")
         deleted.append(memory_id)
     return deleted
+
+
+def register_temporary_evidence_cleanup(pointer: dict[str, Any], receipt_path: Path) -> None:
+    """Register one exact pointer for normal or interpreter-exit cleanup."""
+    memory_id = str(pointer.get("memory_id") or "").strip()
+    if not memory_id or pointer.get("record_kind") != "temporary_review_evidence":
+        raise ValueError("temporary evidence cleanup registration requires an exact temporary pointer")
+    existing = _PENDING_TEMP_EVIDENCE_CLEANUPS.get(memory_id)
+    if existing is not None:
+        prior = existing.get("pointer", {})
+        if prior.get("content_sha256") != pointer.get("content_sha256"):
+            raise RuntimeError("one temporary evidence ID was registered with conflicting content digests")
+        return
+    _PENDING_TEMP_EVIDENCE_CLEANUPS[memory_id] = {
+        "pointer": deep_copy_json(pointer),
+        "receipt_path": Path(receipt_path),
+        "completed": False,
+        "release_confirmed": False,
+        "receipt": None,
+    }
+
+
+def _finalize_registered_temporary_evidence_cleanup(memory_id: str) -> dict[str, Any]:
+    item = _PENDING_TEMP_EVIDENCE_CLEANUPS[memory_id]
+    if item.get("completed") is True and isinstance(item.get("receipt"), dict):
+        return item["receipt"]
+    pointer = item["pointer"]
+    receipt: dict[str, Any] = {
+        "schema": "red-team-gate-temporary-evidence-cleanup-v1",
+        "target": f"Memory Fabric temporary evidence record {memory_id}",
+        "memory_id": memory_id,
+        "status": "failed",
+        "record_cap": MAX_TEMP_EVIDENCE_CHUNKS + 1,
+        "byte_cap": (MAX_TEMP_EVIDENCE_CHUNKS + 1) * TEMP_EVIDENCE_CHUNK_PAYLOAD_MAX_UTF8_BYTES,
+        "active_pointer_check": "pending",
+        "post_delete_check": "pending",
+        "recursive_tree_check": "pending",
+        "recursive_tree_entry_count": None,
+        "deleted_memory_ids": [],
+        "observed_absence_paths": [],
+    }
+    try:
+        if item.get("release_confirmed") is not True:
+            raise RuntimeError(
+                "exceptional exit did not prove reviewer references were released; retained until bounded expiry"
+            )
+        if pointer.get("created_by_current_run") is not True:
+            raise RuntimeError(
+                "exact pointer predates this run; retained to avoid deleting evidence another active run may use"
+            )
+        verify_temporary_evidence_pointer(pointer)
+        receipt["active_pointer_check"] = "pass"
+        child_refs = (
+            _chunked_temporary_evidence_child_refs(pointer)
+            if pointer.get("storage_format") else []
+        )
+        target_ids = [str(ref.get("memory_id") or "").strip() for ref in child_refs]
+        target_ids.append(memory_id)
+        if any(not value for value in target_ids) or len(set(target_ids)) != len(target_ids):
+            raise RuntimeError("verified temporary evidence manifest has incomplete or duplicate child IDs")
+        if len(target_ids) > receipt["record_cap"]:
+            raise ValueError(
+                f"temporary evidence cleanup requires {len(target_ids)} records above cap {receipt['record_cap']}"
+            )
+        receipt["expected_memory_ids"] = target_ids
+        try:
+            deleted = purge_temporary_evidence_pointers(
+                [pointer], max_records=receipt["record_cap"]
+            )
+        except Exception as purge_error:
+            confirmed_absent: list[str] = []
+            remaining_ids: list[str] = []
+            references = [*child_refs, {"memory_id": memory_id, "entry_id": pointer.get("entry_id") or memory_id}]
+            for reference in references:
+                target_id = str(reference.get("memory_id") or "").strip()
+                entry_id = str(reference.get("entry_id") or target_id).strip()
+                try:
+                    _assert_temporary_evidence_record_absent(target_id, entry_id)
+                    confirmed_absent.append(target_id)
+                except Exception:
+                    remaining_ids.append(target_id)
+            receipt["deleted_memory_ids"] = confirmed_absent
+            receipt["remaining_memory_ids"] = remaining_ids
+            receipt["recursive_tree_entry_count"] = len(remaining_ids)
+            receipt["recursive_tree_check"] = "pass" if not remaining_ids else "incomplete"
+            raise RuntimeError(
+                f"bounded cleanup failed after exact reconciliation; absent={len(confirmed_absent)} "
+                f"remaining={len(remaining_ids)}: {type(purge_error).__name__}: {purge_error}"
+            ) from purge_error
+        if set(deleted) != set(target_ids) or len(deleted) != len(target_ids):
+            raise RuntimeError("temporary evidence cleanup did not delete the exact verified manifest tree")
+        receipt.update({
+            "status": "pass",
+            "active_pointer_check": "pass",
+            "active_review_references_released": True,
+            "post_delete_check": "pass",
+            "recursive_tree_check": "pass",
+            "recursive_tree_entry_count": 0,
+            "deleted_memory_ids": deleted,
+            "expected_memory_ids": target_ids,
+            "remaining_memory_ids": [],
+            "observed_absence_paths": [
+                "/memory/delete exact ID",
+                "/search force_exact via REST",
+                "memory_retrieve exact ID via Common MCP",
+            ],
+        })
+    except Exception as exc:
+        receipt.update({
+            "status": "failed",
+            "error": f"{type(exc).__name__}: {exc}",
+            "post_delete_check": "incomplete",
+            "recursive_tree_check": "incomplete",
+            "active_review_references_released": False,
+        })
+    receipt["receipt_sha256_full"] = hashlib.sha256(
+        json.dumps(receipt, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    item["completed"] = True
+    item["receipt"] = receipt
+    try:
+        write_json(item["receipt_path"], receipt)
+    except Exception as exc:
+        item["receipt"]["receipt_write_error"] = f"{type(exc).__name__}: {exc}"
+        item["receipt"]["status"] = "failed"
+        item["receipt"].pop("receipt_sha256_full", None)
+        item["receipt"]["receipt_sha256_full"] = hashlib.sha256(
+            json.dumps(item["receipt"], ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        LOGGER.exception("could not persist temporary evidence cleanup receipt for %s", memory_id)
+    return item["receipt"]
+
+
+def finalize_temporary_evidence_cleanup(
+    pointer: dict[str, Any] | None,
+    receipt_path: Path,
+) -> dict[str, Any]:
+    """Purge a run-owned pointer and return its exact, hash-bound receipt."""
+    if pointer is None:
+        return {"status": "not_required", "target": "no temporary evidence pointer was created"}
+    memory_id = str(pointer.get("memory_id") or "").strip()
+    if memory_id not in _PENDING_TEMP_EVIDENCE_CLEANUPS:
+        register_temporary_evidence_cleanup(pointer, receipt_path)
+    _PENDING_TEMP_EVIDENCE_CLEANUPS[memory_id]["release_confirmed"] = True
+    return _finalize_registered_temporary_evidence_cleanup(memory_id)
+
+
+def cleanup_unfinalized_temporary_evidence_at_exit() -> None:
+    """Best-effort exact cleanup on exceptional interpreter shutdown."""
+    for memory_id, item in list(_PENDING_TEMP_EVIDENCE_CLEANUPS.items()):
+        if item.get("completed") is True:
+            continue
+        try:
+            _finalize_registered_temporary_evidence_cleanup(memory_id)
+        except Exception:
+            LOGGER.exception("unhandled failure while cleaning temporary evidence %s", memory_id)
+
+
+atexit.register(cleanup_unfinalized_temporary_evidence_at_exit)
 
 
 def complete_evidence_fixed_floor_for_value(
@@ -4715,6 +5116,14 @@ def compact_single_lane_packet(
         source_samples_sha256=source_samples_sha256,
         lane_id=lane_id,
     )
+    if source_page is not None and isinstance(prepared.get("PROVENANCE"), dict):
+        # The full artifact path/hash arrays were checked against the retained
+        # pointer before page construction. The reviewer needs the pointer-bound
+        # transport claim, changed-path index, and this page's digest; repeating
+        # the full manifest in every page request defeats the token preflight.
+        prepared["PROVENANCE"] = compact_packet_section_for_key(
+            "PROVENANCE", prepared["PROVENANCE"], 760
+        )
     prepared = _attach_gate_execution_evidence(
         prepared,
         lane_id=lane_id,
@@ -4723,7 +5132,7 @@ def compact_single_lane_packet(
     packet, _, _ = checker_normalized_packet(prepared)
     if "EVIDENCE" in packet:
         packet["EVIDENCE"] = compact_packet_section_for_key(
-            "EVIDENCE", packet["EVIDENCE"], 1600
+            "EVIDENCE", packet["EVIDENCE"], max_review_chars
         )
     if checker_user_content_chars(packet) <= max_review_chars:
         # Structured file entries can trigger sequential-fragment review even
@@ -4771,7 +5180,7 @@ def compact_single_lane_packet(
             else:
                 candidate[key] = compact_required_field(candidate.get(key, ""), limit)
         candidate["EVIDENCE"] = compact_packet_section_for_key(
-            "EVIDENCE", candidate.get("EVIDENCE", []), 1600
+            "EVIDENCE", candidate.get("EVIDENCE", []), max_review_chars
         )
         source_delivery = candidate.get("SOURCE_DELIVERY")
         if isinstance(source_delivery, dict):
@@ -4858,6 +5267,29 @@ def compact_single_lane_packet(
     )
 
 
+def _lane_packet_preparation_copy(
+    original: dict[str, Any],
+    *,
+    lane_id: str,
+) -> dict[str, Any]:
+    """Copy only reviewer inputs; full artifacts remain producer-side evidence.
+
+    Pointer-backed source pages carry the exact bytes a reviewer receives.
+    Re-copying the complete artifact bodies for each page adds no review
+    evidence because FULL_ARTIFACTS is excluded from the checker envelope.
+    Solid Snake's focused excerpt builder is the one lane that still needs the
+    source bodies while constructing its bounded scopes.
+    """
+    needs_full_source = (
+        lane_id == SOLID_SNAKE_LANE_ID
+        and original.get("SOLID_SNAKE_FOCUS") is not None
+    )
+    source = original
+    if not needs_full_source and "FULL_ARTIFACTS" in original:
+        source = {key: value for key, value in original.items() if key != "FULL_ARTIFACTS"}
+    return deep_copy_json(source)
+
+
 def lane_packets_for_budget(
     original: dict[str, Any],
     max_review_chars: int,
@@ -4869,11 +5301,27 @@ def lane_packets_for_budget(
     lane_id: str = "",
     prior_route_receipts: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    prepared = (
-        deep_copy_json(original)
-        if pointer_already_verified
-        else ensure_temporary_evidence_pointer(original, max_review_chars)
-    )
+    if pointer_already_verified:
+        page_source = (
+            _source_page_path_index_packet(original)
+            if source_page is not None
+            else original
+        )
+        prepared = _lane_packet_preparation_copy(page_source, lane_id=lane_id)
+    else:
+        # Pointer creation needs the complete producer-side artifacts once.
+        # Remove those bodies immediately after the durable evidence pointer
+        # has been established; they are not duplicated into each page packet.
+        prepared = ensure_temporary_evidence_pointer(original, max_review_chars)
+        if source_page is not None:
+            prepared = _source_page_path_index_packet(prepared)
+        if not (
+            lane_id == SOLID_SNAKE_LANE_ID
+            and prepared.get("SOLID_SNAKE_FOCUS") is not None
+        ):
+            prepared.pop("FULL_ARTIFACTS", None)
+    if lane_id == SOLID_SNAKE_LANE_ID and prepared.get("SOLID_SNAKE_FOCUS") is not None:
+        return solid_snake_focused_packets(prepared, max_review_chars)
     compaction_budget = max(800, int(max_review_chars) - LANE_COMPACTION_HEADROOM_CHARS)
     try:
         return [compact_single_lane_packet(
@@ -4987,6 +5435,297 @@ def source_page_receipt(page: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _solid_snake_focus_manifest(original: dict[str, Any]) -> dict[str, Any]:
+    """Verify and describe explicit, byte-attested Solid Snake excerpt scopes."""
+    focus = original.get("SOLID_SNAKE_FOCUS")
+    provenance = original.get("PROVENANCE")
+    pointer = provenance.get("temporary_evidence_pointer") if isinstance(provenance, dict) else None
+    artifacts = original.get("FULL_ARTIFACTS")
+    if (
+        not isinstance(focus, dict)
+        or focus.get("schema") != SOLID_SNAKE_FOCUS_SCHEMA
+        or not isinstance(focus.get("scopes"), list)
+        or not focus["scopes"]
+        or not isinstance(provenance, dict)
+        or provenance.get("pointer_verified") is not True
+        or not isinstance(pointer, dict)
+        or pointer.get("verified") is not True
+        or pointer.get("retention_verified") is not True
+        or not isinstance(artifacts, list)
+        or not artifacts
+    ):
+        raise ValueError("Solid Snake requires explicit focus scopes and a verified complete-source pointer")
+    source_packet_sha256 = str(pointer.get("source_packet_sha256") or pointer.get("packet_sha256") or "")
+    if (
+        re.fullmatch(r"[0-9a-f]{64}", source_packet_sha256) is None
+        or (pointer.get("source_packet_sha256") and pointer.get("packet_sha256")
+            and pointer["source_packet_sha256"] != pointer["packet_sha256"])
+    ):
+        raise ValueError("Solid Snake focus scopes are not bound to one verified source-packet digest")
+    attestation = full_artifacts_transport_attestation(original)
+    if (
+        not isinstance(attestation, dict)
+        or attestation.get("transport") != "pointer_backed_complete_bytes"
+        or attestation.get("complete_bytes_stored") is not True
+        or attestation.get("inline_bytes_in_lane") is not False
+        or attestation != provenance.get("full_artifacts_transport")
+    ):
+        raise ValueError("Solid Snake focus scopes lack the canonical complete-artifact attestation")
+    canonical_artifacts, _ = _canonical_source_artifacts(artifacts)
+    artifact_by_path = {item["path"]: item for item in canonical_artifacts}
+    scope_ids: set[str] = set()
+    scopes: list[dict[str, Any]] = []
+    for scope in focus["scopes"]:
+        if not isinstance(scope, dict):
+            raise ValueError("Solid Snake focus scope must be an object")
+        scope_id = str(scope.get("scope_id") or "").strip()
+        intent = str(scope.get("intent") or "").strip()
+        excerpts = scope.get("excerpts")
+        if (
+            not scope_id or scope_id in scope_ids or not intent
+            or not isinstance(excerpts, list) or not excerpts
+        ):
+            raise ValueError("Solid Snake focus scope needs a unique id, intent, and exact source ranges")
+        scope_ids.add(scope_id)
+        criterion_ids = scope.get("criterion_ids", [])
+        if (
+            not isinstance(criterion_ids, list)
+            or any(not isinstance(value, str) or not value.strip() for value in criterion_ids)
+            or len(set(criterion_ids)) != len(criterion_ids)
+        ):
+            raise ValueError(f"Solid Snake scope {scope_id} has invalid acceptance-criterion references")
+        normalized_excerpts: list[dict[str, Any]] = []
+        seen_ranges: set[tuple[str, int, int]] = set()
+        for excerpt in excerpts:
+            if not isinstance(excerpt, dict):
+                raise ValueError(f"Solid Snake scope {scope_id} contains a non-object excerpt")
+            path = str(excerpt.get("path") or "").strip()
+            start_line, end_line = excerpt.get("start_line"), excerpt.get("end_line")
+            artifact = artifact_by_path.get(path)
+            if (
+                artifact is None or type(start_line) is not int or type(end_line) is not int
+                or start_line < 1 or end_line < start_line
+            ):
+                raise ValueError(f"Solid Snake scope {scope_id} has an invalid source range for {path or '<unknown>'}")
+            key = (path, start_line, end_line)
+            if key in seen_ranges:
+                raise ValueError(f"Solid Snake scope {scope_id} repeats a source range")
+            seen_ranges.add(key)
+            source_lines = artifact["content"].splitlines(keepends=True)
+            if end_line > len(source_lines):
+                raise ValueError(f"Solid Snake scope {scope_id} range exceeds complete source: {path}:{start_line}-{end_line}")
+            content = "".join(source_lines[start_line - 1:end_line])
+            if not content:
+                raise ValueError(f"Solid Snake scope {scope_id} selects an empty source range")
+            excerpt_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            normalized_excerpts.append({
+                "path": path,
+                "start_line": start_line,
+                "end_line": end_line,
+                "file_sha256_full": artifact["file_sha256_full"],
+                "excerpt_sha256": excerpt_sha256,
+                "content": content,
+            })
+        scopes.append({
+            "scope_id": scope_id,
+            "intent": intent,
+            "criterion_ids": criterion_ids,
+            "excerpts": normalized_excerpts,
+        })
+    artifact_index = [
+        {
+            "path": item["path"],
+            "file_sha256_full": item["file_sha256_full"],
+            "size_bytes": item["size_bytes"],
+        }
+        for item in canonical_artifacts
+    ]
+    artifact_manifest_sha256 = hashlib.sha256(
+        json.dumps(artifact_index, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    manifest = {
+        "schema": SOLID_SNAKE_FOCUS_SCHEMA,
+        "source_packet_sha256": source_packet_sha256,
+        "artifact_count": len(canonical_artifacts),
+        "artifact_manifest_sha256": artifact_manifest_sha256,
+        "scope_count": len(scopes),
+        "scopes": [
+            {
+                "scope_id": scope["scope_id"],
+                "intent": scope["intent"],
+                "criterion_ids": scope["criterion_ids"],
+                "excerpts": [
+                    {key: excerpt[key] for key in (
+                        "path", "start_line", "end_line", "file_sha256_full", "excerpt_sha256"
+                    )}
+                    for excerpt in scope["excerpts"]
+                ],
+            }
+            for scope in scopes
+        ],
+    }
+    manifest["manifest_sha256"] = hashlib.sha256(
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return {"manifest": manifest, "scopes": scopes}
+
+
+def solid_snake_focused_packets(
+    original: dict[str, Any],
+    max_review_chars: int,
+) -> list[dict[str, Any]]:
+    """Build bounded Solid Snake packets from exact, explicitly selected source bytes."""
+    if int(max_review_chars) > SOLID_SNAKE_PACKET_LIMIT:
+        max_review_chars = SOLID_SNAKE_PACKET_LIMIT
+    verified = _solid_snake_focus_manifest(original)
+    provenance = original["PROVENANCE"]
+    pointer = provenance["temporary_evidence_pointer"]
+    pointer_fields = {
+        key: pointer[key]
+        for key in (
+            "memory_id", "source_packet_sha256", "verified", "retention_verified",
+        )
+        if key in pointer
+    }
+    provenance_fields = {
+        key: provenance[key]
+        for key in ("repo_or_scope", "base_revision", "provenance_verified")
+        if key in provenance
+    }
+    artifact_transport = provenance["full_artifacts_transport"]
+    provenance_fields.update({
+        "temporary_evidence_pointer": pointer_fields,
+        "source_delivery": {
+            "transport": artifact_transport["transport"],
+            "complete_bytes_stored": artifact_transport["complete_bytes_stored"],
+            "inline_bytes_in_lane": artifact_transport["inline_bytes_in_lane"],
+            "artifact_count": verified["manifest"]["artifact_count"],
+            "artifact_manifest_sha256": verified["manifest"]["artifact_manifest_sha256"],
+            "focus_manifest_sha256": verified["manifest"]["manifest_sha256"],
+        },
+    })
+    source_criteria = original.get("ACCEPTANCE_CRITERIA", [])
+    criteria_by_id = {
+        str(item.get("id")): item
+        for item in source_criteria
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    } if isinstance(source_criteria, list) else {}
+    packets: list[dict[str, Any]] = []
+    for scope in verified["scopes"]:
+        criterion_ids = scope["criterion_ids"]
+        if criterion_ids:
+            if any(criterion_id not in criteria_by_id for criterion_id in criterion_ids):
+                raise ValueError(f"Solid Snake scope {scope['scope_id']} references an unknown acceptance criterion")
+            criteria = [deep_copy_json(criteria_by_id[criterion_id]) for criterion_id in criterion_ids]
+        else:
+            criteria = deep_copy_json(source_criteria)
+        diff_entries: list[dict[str, str]] = []
+        excerpt_attestations: list[dict[str, Any]] = []
+        for excerpt in scope["excerpts"]:
+            diff_entries.append({
+                "path": excerpt["path"],
+                "diff": excerpt["content"],
+            })
+            excerpt_attestations.append({
+                "index": len(excerpt_attestations),
+                "start_line": excerpt["start_line"],
+                "end_line": excerpt["end_line"],
+                "file_sha256_full": excerpt["file_sha256_full"],
+                "excerpt_sha256": excerpt["excerpt_sha256"],
+            })
+        packet = {
+            "TASK": f"Solid Snake focused reliability review {scope['scope_id']}: {scope['intent']}",
+            "ACCEPTANCE_CRITERIA": criteria,
+            "DIFF_OR_FILES": diff_entries,
+            "TESTS": ["Exact related test code is included in the named source excerpts."],
+            "EVIDENCE": [{
+                "id": "source-pointer",
+                "observed_outcome": "complete source pointer verified; named excerpts match file hashes",
+                "status": "pass",
+                "artifact_ref": verified["manifest"]["source_packet_sha256"],
+            }],
+            "KNOWN_CONSTRAINTS": ["Focused source excerpts; full source remains at the verified pointer."],
+            "OUT_OF_SCOPE": [],
+            "PROVENANCE": provenance_fields,
+            "SOLID_SNAKE_SCOPE": {
+                "schema": SOLID_SNAKE_FOCUS_SCHEMA,
+                "scope_id": scope["scope_id"],
+                "intent": scope["intent"],
+                "source_packet_sha256": verified["manifest"]["source_packet_sha256"],
+                "artifact_count": verified["manifest"]["artifact_count"],
+                "manifest_sha256": verified["manifest"]["manifest_sha256"],
+                "excerpts": excerpt_attestations,
+            },
+        }
+        chars = checker_user_content_chars(packet)
+        if chars > int(max_review_chars):
+            raise ValueError(
+                f"Solid Snake focused scope {scope['scope_id']} requires {chars} characters, "
+                f"over its {int(max_review_chars)}-character skill limit; narrow exact source ranges"
+            )
+        packets.append(packet)
+    return packets
+
+
+def _source_page_path_index_packet(original: dict[str, Any]) -> dict[str, Any]:
+    """Keep the complete changed-path index beside pointer-verified source pages.
+
+    The page bodies are the reviewer-visible source. Repeating diff bodies,
+    per-file samples, or all-file digest arrays in every page request is
+    redundant and can exceed the local router's prompt budget. Before removing
+    those repeated fields, prove that the path index and pointer-backed artifact
+    manifest name exactly the same files.
+    """
+    if not isinstance(original, dict):
+        raise ValueError("source-page packet requires a typed source packet")
+    artifacts = original.get("FULL_ARTIFACTS")
+    provenance = original.get("PROVENANCE")
+    if not isinstance(artifacts, list) or not artifacts or not isinstance(provenance, dict):
+        raise ValueError("source-page packet requires complete pointer-backed artifacts")
+    if provenance.get("pointer_verified") is not True:
+        raise ValueError("source-page packet requires a verified source pointer")
+    attestation = full_artifacts_transport_attestation(original)
+    if (
+        attestation != provenance.get("full_artifacts_transport")
+        or attestation.get("transport") != "pointer_backed_complete_bytes"
+        or attestation.get("complete_bytes_stored") is not True
+        or attestation.get("inline_bytes_in_lane") is not False
+    ):
+        raise ValueError("source-page packet lacks a verified complete-byte artifact manifest")
+    artifact_paths = [
+        str(item.get("path") or "").strip()
+        for item in artifacts
+        if isinstance(item, dict)
+    ]
+    indexed_paths = _source_paths_from_diff(original.get("DIFF_OR_FILES"))
+    supporting_paths = provenance.get("supporting_artifact_refs", [])
+    if not isinstance(supporting_paths, list) or any(
+        not isinstance(path, str) or not path.strip() for path in supporting_paths
+    ):
+        raise ValueError("source-page supporting artifact paths must be an explicit string list")
+    supporting_paths = [path.strip() for path in supporting_paths]
+    if len(supporting_paths) != len(set(supporting_paths)):
+        raise ValueError("source-page supporting artifact paths contain duplicates")
+    artifact_path_set = set(artifact_paths)
+    indexed_path_set = set(indexed_paths)
+    supporting_path_set = set(supporting_paths)
+    if (
+        len(artifact_paths) != len(artifacts)
+        or not artifact_paths
+        or any(not path for path in artifact_paths)
+        or len(artifact_paths) != len(set(artifact_paths))
+        or not indexed_paths
+        or len(indexed_paths) != len(set(indexed_paths))
+        or not indexed_path_set.issubset(artifact_path_set)
+        or supporting_path_set != artifact_path_set - indexed_path_set
+    ):
+        raise ValueError("changed and supporting path indexes do not exactly cover the verified artifact manifest")
+    candidate = dict(original)
+    candidate["DIFF_OR_FILES"] = indexed_paths
+    candidate.pop("SOURCE_FILE_SAMPLES", None)
+    return candidate
+
+
 def lane_packets_for_source_pages(
     original: dict[str, Any],
     requested_budget: int,
@@ -4999,6 +5738,26 @@ def lane_packets_for_source_pages(
     prior_route_receipts: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any] | None], int]:
     """Preflight one complete packet for every verified source page."""
+    if lane_id == SOLID_SNAKE_LANE_ID and original.get("SOLID_SNAKE_FOCUS") is not None:
+        verified_pages = validate_source_review_page_sequence(source_pages) if source_pages else []
+        if len(verified_pages) != len(source_pages):
+            raise ValueError("Solid Snake focus preflight received an incomplete primary source-page sequence")
+        packets, selected_budget = compatible_lane_packets_for_budget(
+            original,
+            min(int(requested_budget), SOLID_SNAKE_PACKET_LIMIT),
+            pointer_already_verified=pointer_already_verified,
+            source_page=None,
+            source_samples=None,
+            source_samples_sha256="",
+            lane_id=lane_id,
+            prior_route_receipts=prior_route_receipts,
+        )
+        if not packets or any(
+            packet.get("SOLID_SNAKE_SCOPE", {}).get("schema") != SOLID_SNAKE_FOCUS_SCHEMA
+            for packet in packets
+        ):
+            raise ValueError("Solid Snake focused source preflight did not produce attested scope packets")
+        return packets, [None] * len(packets), selected_budget
     verified_pages = validate_source_review_page_sequence(source_pages) if source_pages else []
     pages: list[dict[str, Any] | None] = list(source_pages) if source_pages else [None]
     if source_pages and len(verified_pages) != len(source_pages):
@@ -5016,8 +5775,12 @@ def lane_packets_for_source_pages(
             requested_budget,
             pointer_already_verified=pointer_already_verified,
             source_page=page,
-            source_samples=source_samples,
-            source_samples_sha256=source_samples_sha256,
+            # The exact source bytes are already sent as ordered, hashed pages.
+            # Repeating per-file samples and hashes in every page request adds
+            # prompt cost but no coverage: the parent pointer and page sequence
+            # verify all bytes before this packet is constructed.
+            source_samples=None,
+            source_samples_sha256="",
             lane_id=lane_id,
             prior_route_receipts=prior_route_receipts,
         )
@@ -5053,6 +5816,19 @@ def preflight_all_lane_source_packets(
     This is only a lower-bound check: later lanes also receive real preceding
     route receipts, so their final packet must still pass its normal preflight.
     """
+    if source_pages:
+        provenance = original.get("PROVENANCE") if isinstance(original, dict) else None
+        pointer = provenance.get("temporary_evidence_pointer") if isinstance(provenance, dict) else None
+        if (
+            not isinstance(provenance, dict)
+            or provenance.get("pointer_verified") is not True
+            or not isinstance(pointer, dict)
+            or pointer.get("verified") is not True
+            or pointer.get("retention_verified") is not True
+        ):
+            raise ValueError("source-page preflight requires a verified, retained evidence pointer before hydration")
+        if full_artifacts_transport_attestation(original) != provenance.get("full_artifacts_transport"):
+            raise ValueError("source-page preflight requires exact complete-artifact transport attestation")
     for lane in lanes:
         lane_id = str(lane.get("id") or "")
         try:
@@ -5064,6 +5840,91 @@ def preflight_all_lane_source_packets(
             )
         except ValueError as exc:
             raise ValueError(f"lane {lane_id} cannot fit complete source: {exc}") from exc
+
+
+def preflight_all_lane_source_packets_before_pointer(
+    original: dict[str, Any],
+    lanes: list[dict[str, Any]],
+    requested_budget: int,
+) -> None:
+    """Size-check every local source page before creating a Memory Fabric pointer.
+
+    The provisional pointer exists only in a deep-copied packet used for local
+    serialization sizing. It is never persisted or returned to a caller. This
+    catches lane-budget failures (including focused Solid Snake scopes) before
+    an avoidable temporary evidence write can leave cleanup work behind.
+    """
+    artifacts = original.get("FULL_ARTIFACTS")
+    if not isinstance(artifacts, list) or not artifacts:
+        return
+
+    pages = _source_review_pages_from_artifacts(artifacts)
+    candidate = deep_copy_json(original)
+    provenance = candidate.get("PROVENANCE")
+    if not isinstance(provenance, dict):
+        raise ValueError("pre-pointer source sizing requires typed provenance")
+    transport = full_artifacts_transport_attestation(candidate)
+    if not isinstance(transport, dict):
+        raise ValueError("pre-pointer source sizing requires complete-artifact transport attestation")
+
+    # Use maximum-sized opaque fields so the real pointer cannot push a packet
+    # over the cap after this preflight. These values are local sizing fixtures;
+    # they are never sent to a reviewer or used as evidence.
+    provenance["temporary_evidence_pointer"] = {
+        "memory_id": "m" * 128,
+        "source_packet_sha256": "0" * 64,
+        "verified": True,
+        "retention_verified": True,
+    }
+    provenance["pointer_verified"] = True
+    provenance["full_artifacts_transport"] = transport
+    preflight_all_lane_source_packets(
+        candidate,
+        lanes,
+        requested_budget,
+        source_pages=pages,
+        source_samples=None,
+        source_samples_sha256="",
+    )
+
+
+def solid_snake_scope_receipts_cover_manifest(
+    coverage: dict[str, Any],
+    route_receipts: list[dict[str, Any]],
+    manifest: dict[str, Any],
+) -> bool:
+    """Verify each explicit Solid Snake excerpt scope has a local dispatch receipt."""
+    scopes = manifest.get("scopes") if isinstance(manifest, dict) else None
+    if not isinstance(scopes, list) or not scopes:
+        return False
+    expected = [str(scope.get("scope_id") or "") for scope in scopes if isinstance(scope, dict)]
+    if (
+        not expected or len(expected) != len(scopes) or len(set(expected)) != len(expected)
+        or coverage.get("coverage_mode") != "focused_source_excerpts"
+        or coverage.get("complete") is not True
+        or coverage.get("local_route_receipts_valid") is not True
+        or coverage.get("focus_manifest_sha256") != manifest.get("manifest_sha256")
+        or coverage.get("expected_focus_scope_ids") != expected
+        or coverage.get("expected_route_receipt_count") != len(route_receipts)
+        or not route_receipts
+    ):
+        return False
+    actual: list[str] = []
+    for receipt in route_receipts:
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("source_page") != source_page_receipt(None)
+            or not local_route_receipt_valid(receipt)
+        ):
+            return False
+        scope_id = receipt.get("focus_scope_id")
+        if not isinstance(scope_id, str) or scope_id not in expected:
+            return False
+        actual.append(scope_id)
+    return (
+        set(expected).issubset(set(actual))
+        and coverage.get("covered_focus_scope_ids") == sorted(set(actual))
+    )
 
 
 def profile_text(lane: dict[str, Any], profile_char_budget: int) -> str:
@@ -5573,6 +6434,14 @@ def route_receipt_pages_cover_plan(
     return bool(expected_keys) and all(key in expected_keys for key in actual_keys) and expected_keys.issubset(set(actual_keys))
 
 
+def canonical_json_sha256(value: Any) -> str:
+    """Hash a JSON value using the gate's stable canonical encoding."""
+    encoded = json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def route_receipt_for_dispatch_attempt(
     output_path: Path,
     *,
@@ -5600,6 +6469,51 @@ def route_receipt_for_dispatch_attempt(
     return receipt
 
 
+def grumpy_lane_results_for_source_page(
+    lane_results: list[dict[str, Any]],
+    source_page: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Scope validated lane receipts to one exact Grumpy source page.
+
+    Full-source coverage fields remain global, while each prompt carries only
+    the current page's route receipts. Solid Snake's explicitly bounded focus
+    receipts remain a separate complete scope.
+    """
+    page_identity = source_page_receipt(source_page)
+    page_lane_results: list[dict[str, Any]] = []
+    for lane in lane_results:
+        if not isinstance(lane, dict):
+            raise ValueError("Grumpy page receipt scoping found an invalid reviewer lane")
+        scoped_lane = deep_copy_json(lane)
+        coverage = scoped_lane.get("source_page_coverage")
+        receipts = scoped_lane.get("route_receipts")
+        if not isinstance(coverage, dict) or not isinstance(receipts, list) or not receipts:
+            raise ValueError("Grumpy page receipt scoping found incomplete lane evidence")
+        coverage_mode = coverage.get("coverage_mode", "full_source_pages")
+        if coverage_mode == "full_source_pages":
+            page_receipts = [
+                receipt for receipt in receipts
+                if isinstance(receipt, dict) and receipt.get("source_page") == page_identity
+            ]
+            if not page_receipts:
+                raise ValueError("Grumpy page receipt scoping found no receipt for the current source page")
+        elif coverage_mode == "focused_source_excerpts":
+            page_receipts = receipts
+        else:
+            raise ValueError("Grumpy page receipt scoping found an unsupported coverage mode")
+        coverage["global_expected_route_receipt_count"] = len(receipts)
+        coverage["global_route_receipt_manifest_sha256"] = canonical_json_sha256(receipts)
+        coverage["expected_route_receipt_count"] = len(page_receipts)
+        coverage["receipt_scope"] = (
+            "current_source_page"
+            if coverage_mode == "full_source_pages"
+            else "complete_focused_excerpt_scope"
+        )
+        scoped_lane["route_receipts"] = page_receipts
+        page_lane_results.append(scoped_lane)
+    return page_lane_results
+
+
 def aggregate_grumpy_page_reviews(
     source_pages: list[dict[str, Any]],
     expected_artifacts: list[dict[str, Any]],
@@ -5618,6 +6532,7 @@ def aggregate_grumpy_page_reviews(
     complete = len(page_reviews) == len(source_pages)
     blocked = False
     insufficient = False
+    total_blocking_findings = 0
     problems: list[str] = []
     seen_request_ids: set[str] = set()
     if not complete:
@@ -5673,11 +6588,13 @@ def aggregate_grumpy_page_reviews(
             continue
         if decision == "block" or blocking_findings:
             blocked = True
+            total_blocking_findings += blocking_findings
         elif decision == "insufficient_evidence":
             insufficient = True
     decision = "block" if blocked else "insufficient_evidence" if not complete or insufficient else "no_blocking_defect_found"
     return {
         "decision": decision,
+        "blocking_findings": total_blocking_findings,
         "coverage_complete": complete,
         "source_page_coverage": coverage,
         "page_results": deep_copy_json(page_reviews),
@@ -5846,6 +6763,12 @@ def build_grumpy_packet(
     include_stderr_preview: bool = True,
     include_source_page: bool = True,
     source_page_review_plan: list[dict[str, Any]] | None = None,
+    global_source_page_review_plan_count: int | None = None,
+    global_source_page_review_plan_sha256: str | None = None,
+    global_route_receipt_count: int | None = None,
+    global_route_receipt_manifest_sha256: str | None = None,
+    parent_page_plan_verified: bool = False,
+    parent_global_receipts_verified: bool = False,
 ) -> dict[str, Any]:
     packet: dict[str, Any] = {}
     for key in ("TASK", "ACCEPTANCE_CRITERIA", "EVIDENCE", "OUT_OF_SCOPE", "PROVENANCE"):
@@ -5886,6 +6809,10 @@ def build_grumpy_packet(
     for key in ("SOURCE_PAGES", "SOURCE_FILE_SAMPLES", "SOURCE_DELIVERY"):
         if include_source_page and key in original:
             packet[key] = json.loads(json.dumps(original[key], ensure_ascii=False))
+    if include_source_page and packet.get("SOURCE_PAGES") and isinstance(packet.get("PROVENANCE"), dict):
+        packet["PROVENANCE"] = compact_packet_section_for_key(
+            "PROVENANCE", packet["PROVENANCE"], 760
+        )
     validate_source_artifact_delivery(packet)
     validate_source_review_page_delivery(packet)
     validate_source_file_sample_delivery(packet)
@@ -5951,20 +6878,98 @@ def build_grumpy_packet(
         if source_page_review_plan is not None
         else [source_page_receipt(None)]
     )
-    route_receipt_pages_aligned = all(
-        route_receipt_pages_cover_plan(
-            lane.get("route_receipts", []) if isinstance(lane.get("route_receipts"), list) else [],
-            expected_page_receipts,
-        )
-        for lane in lane_results
+    focus_manifest = (
+        _solid_snake_focus_manifest(original)
+        if isinstance(original.get("SOLID_SNAKE_FOCUS"), dict)
+        else None
     )
-    all_source_pages_covered = (
-        len(lane_coverage_rows) == len(lane_results)
+    route_receipt_pages_aligned = True
+    full_source_lanes: list[dict[str, Any]] = []
+    focused_solid_snake_lanes: list[dict[str, Any]] = []
+    supported_coverage_modes = True
+    for lane in lane_results:
+        coverage = lane.get("source_page_coverage") if isinstance(lane, dict) else None
+        receipts = lane.get("route_receipts") if isinstance(lane, dict) else None
+        if not isinstance(coverage, dict) or not isinstance(receipts, list):
+            supported_coverage_modes = False
+            route_receipt_pages_aligned = False
+            continue
+        mode = coverage.get("coverage_mode", "full_source_pages")
+        if mode == "full_source_pages":
+            full_source_lanes.append(lane)
+            route_receipt_pages_aligned = route_receipt_pages_aligned and route_receipt_pages_cover_plan(
+                receipts, expected_page_receipts
+            )
+        elif mode == "focused_source_excerpts" and lane.get("lane_id") == SOLID_SNAKE_LANE_ID:
+            focused_solid_snake_lanes.append(lane)
+            route_receipt_pages_aligned = route_receipt_pages_aligned and bool(
+                focus_manifest
+                and solid_snake_scope_receipts_cover_manifest(coverage, receipts, focus_manifest["manifest"])
+            )
+        else:
+            supported_coverage_modes = False
+            route_receipt_pages_aligned = False
+    all_full_source_pages_covered = (
+        supported_coverage_modes
+        and len(lane_coverage_rows) == len(lane_results)
+        and bool(full_source_lanes)
+        and all(
+            lane["source_page_coverage"].get("complete") is True
+            and lane["source_page_coverage"].get("covered_page_indices") == list(range(
+                int(lane["source_page_coverage"].get("expected_page_count") or 0)
+            ))
+            for lane in full_source_lanes
+        )
+    )
+    solid_snake_focus_complete = (
+        not focused_solid_snake_lanes
+        if focus_manifest is None
+        else (
+            len(focused_solid_snake_lanes) == 1
+            and focused_solid_snake_lanes[0]["source_page_coverage"].get("complete") is True
+            and solid_snake_scope_receipts_cover_manifest(
+                focused_solid_snake_lanes[0]["source_page_coverage"],
+                focused_solid_snake_lanes[0].get("route_receipts", []),
+                focus_manifest["manifest"],
+            )
+        )
+    )
+    all_required_review_coverage_complete = (
+        all_full_source_pages_covered
+        and solid_snake_focus_complete
         and all(row.get("complete") is True for row in lane_coverage_rows)
     )
     all_route_receipts_present = (
         len(route_receipt_rows) == expected_route_receipt_count
         and all(local_route_receipt_valid(receipt) for receipt in route_receipt_rows)
+    )
+    page_plan_count = (
+        global_source_page_review_plan_count
+        if type(global_source_page_review_plan_count) is int
+        else len(expected_page_receipts)
+    )
+    page_plan_sha256 = (
+        global_source_page_review_plan_sha256
+        if isinstance(global_source_page_review_plan_sha256, str)
+        else canonical_json_sha256(expected_page_receipts)
+    )
+    global_receipt_count = (
+        global_route_receipt_count
+        if type(global_route_receipt_count) is int
+        else expected_route_receipt_count
+    )
+    global_receipt_sha256 = (
+        global_route_receipt_manifest_sha256
+        if isinstance(global_route_receipt_manifest_sha256, str)
+        else canonical_json_sha256(route_receipt_rows)
+    )
+    global_receipt_attestation_valid = (
+        parent_page_plan_verified is True
+        and parent_global_receipts_verified is True
+        and page_plan_count >= len(expected_page_receipts)
+        and re.fullmatch(r"[0-9a-f]{64}", page_plan_sha256) is not None
+        and global_receipt_count >= len(route_receipt_rows)
+        and re.fullmatch(r"[0-9a-f]{64}", global_receipt_sha256) is not None
     )
     packet["GATE_EXECUTION_EVIDENCE"] = {
         "inference_mode": "local",
@@ -5977,15 +6982,37 @@ def build_grumpy_packet(
             if lane_coverage_rows else 0
         ),
         "source_page_review_plan": expected_page_receipts,
-        "all_source_pages_covered_by_every_lane": all_source_pages_covered,
+        "source_page_review_plan_scope": (
+            "current_page_with_parent_full_coverage_attestation"
+            if parent_page_plan_verified is True
+            and len(expected_page_receipts) == 1 and page_plan_count > 1
+            else "complete_plan"
+        ),
+        "source_page_plan_verified_by_parent": parent_page_plan_verified is True,
+        "source_page_review_plan_count": page_plan_count,
+        "source_page_review_plan_sha256": page_plan_sha256,
+        "all_full_source_pages_covered_by_full_source_lanes": all_full_source_pages_covered,
+        "solid_snake_focus_review_complete": solid_snake_focus_complete,
+        "all_required_review_coverage_complete": all_required_review_coverage_complete,
         "route_receipt_source": "SDLC_REVIEW_EVIDENCE.lanes[].route_receipts",
         "route_receipt_count": len(route_receipt_rows),
         "expected_route_receipt_count": expected_route_receipt_count,
         "all_lane_receipts_present": all_route_receipts_present,
+        "receipt_scope": (
+            "current_source_page_with_parent_global_receipt_attestation"
+            if len(expected_page_receipts) == 1 and page_plan_count > 1
+            else "complete_review_scope"
+        ),
+        "global_expected_route_receipt_count": global_receipt_count,
+        "global_route_receipt_manifest_sha256": global_receipt_sha256,
+        "global_receipt_set_verified_by_parent": parent_global_receipts_verified is True,
+        "all_global_lane_receipts_present": global_receipt_attestation_valid,
         "route_receipt_page_alignment": route_receipt_pages_aligned,
-        "all_source_pages_covered_by_every_lane": all_source_pages_covered,
         "source_page_coverage_source": "SDLC_REVIEW_EVIDENCE.lanes[].source_page_coverage",
-        "receipt_contract": "every source page is reviewed by every lane and every local route receipt is preserved",
+        "receipt_contract": (
+            "every full-source lane reviews every source page; Solid Snake reviews every named, "
+            "byte-attested focus scope under its 12 KiB limit; all local route receipts are preserved"
+        ),
     }
     return packet
 
@@ -6776,8 +7803,17 @@ def grumpy_packets_for_source_pages(
         raise ValueError("Grumpy page planning requires completed reviewer lanes")
     plan = [source_page_receipt(page) for page in source_pages]
     expected_indices = list(range(len(source_pages)))
+    focus_manifest = (
+        _solid_snake_focus_manifest(original)
+        if isinstance(original.get("SOLID_SNAKE_FOCUS"), dict)
+        else None
+    )
     lane_ids: set[str] = set()
+    full_source_lane_count = 0
+    focused_solid_snake_count = 0
     request_ids: set[str] = set()
+    global_lane_receipt_manifests: list[dict[str, Any]] = []
+    global_route_receipt_count = 0
     for lane in lane_results:
         if not isinstance(lane, dict):
             raise ValueError("Grumpy page planning found an invalid reviewer lane")
@@ -6789,40 +7825,85 @@ def grumpy_packets_for_source_pages(
             or type(lane.get("blocking_findings")) is not int or lane["blocking_findings"] < 0
             or not isinstance(receipts, list) or not isinstance(coverage, dict)
             or coverage.get("complete") is not True
-            or type(coverage.get("expected_page_count")) is not int
-            or coverage.get("expected_page_count") != len(source_pages)
-            or not isinstance(coverage.get("covered_page_indices"), list)
-            or any(type(value) is not int for value in coverage["covered_page_indices"])
-            or coverage.get("covered_page_indices") != expected_indices
             or type(coverage.get("expected_route_receipt_count")) is not int
             or coverage.get("expected_route_receipt_count") != len(receipts)
-            or not route_receipt_pages_cover_plan(receipts, plan)
             or any(not isinstance(receipt, dict) or receipt.get("lane_id") != lane_id
                    or not local_route_receipt_valid(receipt) for receipt in receipts)
         ):
             raise ValueError("Grumpy page planning found incomplete reviewer source or route evidence")
+        coverage_mode = coverage.get("coverage_mode", "full_source_pages")
+        if coverage_mode == "full_source_pages":
+            if (
+                type(coverage.get("expected_page_count")) is not int
+                or coverage.get("expected_page_count") != len(source_pages)
+                or not isinstance(coverage.get("covered_page_indices"), list)
+                or any(type(value) is not int for value in coverage["covered_page_indices"])
+                or coverage.get("covered_page_indices") != expected_indices
+                or not route_receipt_pages_cover_plan(receipts, plan)
+            ):
+                raise ValueError("Grumpy page planning found incomplete full-source page coverage")
+            full_source_lane_count += 1
+        elif coverage_mode == "focused_source_excerpts" and lane_id == SOLID_SNAKE_LANE_ID:
+            if (
+                focus_manifest is None
+                or type(coverage.get("expected_page_count")) is not int
+                or coverage.get("expected_page_count") != len(source_pages)
+                or coverage.get("covered_page_indices") != []
+                or not solid_snake_scope_receipts_cover_manifest(
+                    coverage, receipts, focus_manifest["manifest"]
+                )
+            ):
+                raise ValueError("Grumpy page planning found incomplete Solid Snake focused-excerpt coverage")
+            focused_solid_snake_count += 1
+        else:
+            raise ValueError("Grumpy page planning found an unsupported or misassigned source coverage mode")
         lane_ids.add(lane_id)
+        global_route_receipt_count += len(receipts)
+        global_lane_receipt_manifests.append({
+            "lane_id": lane_id,
+            "receipt_count": len(receipts),
+            "receipts_sha256": canonical_json_sha256(receipts),
+        })
         for receipt in receipts:
             request_id = receipt.get("request_id")
             if (not isinstance(request_id, str) or not request_id.strip() or request_id != request_id.strip()
                     or request_id.lower() == "unknown" or request_id in request_ids):
                 raise ValueError("Grumpy page planning found a missing or reused route request ID")
             request_ids.add(request_id)
-    samples, samples_sha256 = _source_file_samples_from_artifacts(artifacts)
+    if full_source_lane_count < 1 or (
+        focus_manifest is not None and focused_solid_snake_count != 1
+    ):
+        raise ValueError("Grumpy page planning is missing full-source review or the required Solid Snake scope")
+    global_route_receipt_manifest_sha256 = canonical_json_sha256(global_lane_receipt_manifests)
+    global_source_page_review_plan_sha256 = canonical_json_sha256(plan)
+    page_packet_base = _source_page_path_index_packet(original)
     packets: list[dict[str, Any]] = []
     selected_budget = int(requested_budget)
     for page in source_pages:
+        page_identity = source_page_receipt(page)
+        page_lane_results = grumpy_lane_results_for_source_page(lane_results, page)
         page_original = _attach_source_review_page(
-            original, pointer=pointer, source_page=page, source_samples=samples,
-            source_samples_sha256=samples_sha256, lane_id="grumpy_final",
+            page_packet_base, pointer=pointer, source_page=page, source_samples=None,
+            source_samples_sha256="", lane_id="grumpy_final",
         )
         packet = build_grumpy_packet(
-            page_original, lane_results, max_diff_chars, max_tests_chars, max_constraints_chars,
-            include_source_page=True, source_page_review_plan=plan,
+            page_original, page_lane_results, max_diff_chars, max_tests_chars, max_constraints_chars,
+            include_source_page=True, source_page_review_plan=[page_identity],
+            global_source_page_review_plan_count=len(plan),
+            global_source_page_review_plan_sha256=global_source_page_review_plan_sha256,
+            global_route_receipt_count=global_route_receipt_count,
+            global_route_receipt_manifest_sha256=global_route_receipt_manifest_sha256,
+            parent_page_plan_verified=True,
+            parent_global_receipts_verified=True,
         )
         execution = packet.get("GATE_EXECUTION_EVIDENCE")
         if not isinstance(execution, dict) or any(execution.get(key) is not True for key in (
-            "all_source_pages_covered_by_every_lane", "all_lane_receipts_present", "route_receipt_page_alignment",
+            "all_full_source_pages_covered_by_full_source_lanes",
+            "solid_snake_focus_review_complete",
+            "all_required_review_coverage_complete",
+            "all_lane_receipts_present",
+            "all_global_lane_receipts_present",
+            "route_receipt_page_alignment",
         )):
             raise ValueError("Grumpy page planning could not prove complete prior lane coverage")
         unfitted = packet
@@ -6835,11 +7916,226 @@ def grumpy_packets_for_source_pages(
             != {key: value for key, value in fitted_execution.items() if key not in plan_fields}
         ):
             raise ValueError("Grumpy page planning changed gate execution evidence")
-        if packet.get("SOURCE_PAGES") != [page] or _restore_grumpy_page_plan(packet) != plan:
-            raise ValueError("Grumpy page planning changed source bytes or page coverage")
+        if packet.get("SOURCE_PAGES") != [page] or _restore_grumpy_page_plan(packet) != [page_identity]:
+            raise ValueError("Grumpy page planning changed source bytes or its scoped page identity")
+        fitted_gate_evidence = packet.get("GATE_EXECUTION_EVIDENCE")
+        if not isinstance(fitted_gate_evidence, dict) or (
+            fitted_gate_evidence.get("source_page_review_plan_count") != len(plan)
+            or fitted_gate_evidence.get("source_page_review_plan_sha256") != global_source_page_review_plan_sha256
+            or fitted_gate_evidence.get("global_expected_route_receipt_count") != global_route_receipt_count
+            or fitted_gate_evidence.get("global_route_receipt_manifest_sha256") != global_route_receipt_manifest_sha256
+        ):
+            raise ValueError("Grumpy page planning lost the parent-verified global coverage manifest")
         packets.append(packet)
         selected_budget = max(selected_budget, page_budget)
     return packets, selected_budget
+
+
+def dispatch_grumpy_source_page_reviews(
+    packets: list[dict[str, Any]],
+    source_pages: list[dict[str, Any]],
+    *,
+    launcher: Path,
+    tmp_dir: Path,
+    raw_dir: Path,
+    evidence_poll_s: float,
+    max_tokens: int,
+    max_review_chars: int,
+    response_schema_file: Path,
+    child_args: list[str],
+) -> dict[str, Any]:
+    """Dispatch one Grumpy review per verified page and retain exact receipts."""
+    if not packets or len(packets) != len(source_pages):
+        raise ValueError("Grumpy source-page dispatch requires one packet for every source page")
+    validate_source_review_page_sequence(source_pages)
+    for index, (packet, page) in enumerate(zip(packets, source_pages)):
+        if not isinstance(packet, dict) or packet.get("SOURCE_PAGES") != [page]:
+            raise ValueError(f"Grumpy source-page packet {index} is not bound to its exact page bytes")
+        validate_source_review_page_delivery(packet)
+        if checker_user_content_chars(packet) > safe_review_chars(max_review_chars):
+            raise ValueError(f"Grumpy source-page packet {index} exceeds the validated review budget")
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    prompt_path = write_compact_grumpy_prompt(tmp_dir)
+    page_reviews: list[dict[str, Any]] = []
+    packet_paths: list[str] = []
+    output_paths: list[str] = []
+    raw_paths: list[str] = []
+    stderr_paths: list[str] = []
+    route_receipts: list[dict[str, Any]] = []
+    dispatch_count = 0
+    stderr_previews: list[str] = []
+
+    for index, (packet, source_page) in enumerate(zip(packets, source_pages), 1):
+        page_id = f"page-{index:04d}"
+        packet_path = tmp_dir / f"grumpy_review_packet.{page_id}.json"
+        evidence_packet_path = raw_dir / f"grumpy_review_packet.{page_id}.json"
+        output_path = raw_dir / f"grumpy_final.{page_id}.result.json"
+        raw_path = raw_dir / f"grumpy_final.{page_id}.raw.txt"
+        stderr_path = raw_dir / f"grumpy_final.{page_id}.stderr.txt"
+        route_path = raw_dir / f"grumpy_final.{page_id}.route.json"
+        write_json(packet_path, packet)
+        write_json(evidence_packet_path, packet)
+        command = [
+            str(launcher),
+            "--input", str(packet_path),
+            "--output", str(output_path),
+            "--raw-output", str(raw_path),
+            "--route-receipt-output", str(route_path),
+            "--evidence-poll-s", str(evidence_poll_s),
+            "--max-tokens", str(max_tokens),
+            "--max-review-chars", str(max_review_chars),
+            "--prompt-file", str(prompt_path),
+            "--response-schema-file", str(response_schema_file),
+            "--model", DEFAULT_GRUMPY_MODEL,
+        ]
+        output_path.unlink(missing_ok=True)
+        raw_path.unlink(missing_ok=True)
+        route_path.unlink(missing_ok=True)
+        dispatch_count += 1
+        try:
+            proc = subprocess.run(
+                command + child_args,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+        except OSError as exc:
+            error_text = f"{type(exc).__name__}: {exc}"
+            stderr_path.write_text(error_text, encoding="utf-8")
+            receipt = route_receipt_for_dispatch_attempt(
+                output_path,
+                lane_id="grumpy_final",
+                source_page=source_page,
+                attempt="source_page",
+                route_path=route_path,
+            )
+            route_receipts.append(receipt)
+            page_reviews.append({
+                "source_page": source_page_receipt(source_page),
+                "exit_code": 127,
+                "parse_error": error_text,
+                "route_receipts": [receipt],
+                "result": None,
+            })
+            packet_paths.append(str(evidence_packet_path))
+            output_paths.append(str(output_path))
+            raw_paths.append(str(raw_path))
+            stderr_paths.append(str(stderr_path))
+            stderr_previews.append(error_text[:240])
+            break
+        receipt = route_receipt_for_dispatch_attempt(
+            output_path,
+            lane_id="grumpy_final",
+            source_page=source_page,
+            attempt="source_page",
+            route_path=route_path,
+        )
+        route_receipts.append(receipt)
+        stderr_path.write_text(proc.stderr, encoding="utf-8")
+        if proc.stderr.strip():
+            stderr_previews.append(proc.stderr.strip()[:240])
+        parsed: dict[str, Any] | None = None
+        parse_error = ""
+        if proc.returncode == 0:
+            candidate, parse_error = load_json_or_error(output_path)
+            if isinstance(candidate, dict):
+                parsed = candidate
+            elif not parse_error:
+                parse_error = "Grumpy page result is not an object"
+        identity = source_page_receipt(source_page)
+        if proc.returncode == 0 and not parse_error:
+            _decision, _blocking, result_error = summarize_grumpy_final_result(parsed)
+            if result_error:
+                parse_error = result_error
+            elif not reviewer_result_matches_final_route(
+                parsed, receipt, lane_id="grumpy_final", source_page=source_page,
+            ):
+                parse_error = "Grumpy page result does not match its local route receipt"
+        page_reviews.append({
+            "source_page": identity,
+            "exit_code": proc.returncode,
+            "parse_error": parse_error,
+            "route_receipts": [receipt],
+            "result": parsed,
+        })
+        packet_paths.append(str(evidence_packet_path))
+        output_paths.append(str(output_path))
+        raw_paths.append(str(raw_path))
+        stderr_paths.append(str(stderr_path))
+        if proc.returncode != 0 or parse_error:
+            # A terminal transport/schema defect cannot be repaired by sending
+            # the remaining pages unchanged. Stop the lane and preserve the
+            # uncovered-page failure in the final aggregate.
+            break
+
+    return {
+        "page_reviews": page_reviews,
+        "dispatch_count": dispatch_count,
+        "route_receipts": route_receipts,
+        "packet_paths": packet_paths,
+        "output_paths": output_paths,
+        "raw_paths": raw_paths,
+        "stderr_paths": stderr_paths,
+        "stderr_preview": "\n".join(stderr_previews)[:240],
+    }
+
+
+def run_grumpy_source_page_reviews(
+    original: dict[str, Any],
+    lane_results: list[dict[str, Any]],
+    source_pages: list[dict[str, Any]],
+    *,
+    requested_budget: int,
+    max_diff_chars: int,
+    max_tests_chars: int,
+    max_constraints_chars: int,
+    pointer_already_verified: bool,
+    verified_source_packet_sha256: str,
+    launcher: Path,
+    tmp_dir: Path,
+    raw_dir: Path,
+    evidence_poll_s: float,
+    max_tokens: int,
+    response_schema_file: Path,
+    child_args: list[str],
+) -> dict[str, Any]:
+    """Plan, dispatch, and aggregate a source-complete Grumpy review."""
+    packets, selected_budget = grumpy_packets_for_source_pages(
+        original,
+        lane_results,
+        source_pages,
+        requested_budget=requested_budget,
+        max_diff_chars=max_diff_chars,
+        max_tests_chars=max_tests_chars,
+        max_constraints_chars=max_constraints_chars,
+        pointer_already_verified=pointer_already_verified,
+        verified_source_packet_sha256=verified_source_packet_sha256,
+    )
+    dispatch = dispatch_grumpy_source_page_reviews(
+        packets,
+        source_pages,
+        launcher=launcher,
+        tmp_dir=tmp_dir,
+        raw_dir=raw_dir,
+        evidence_poll_s=evidence_poll_s,
+        max_tokens=max_tokens,
+        max_review_chars=selected_budget,
+        response_schema_file=response_schema_file,
+        child_args=child_args,
+    )
+    aggregate = aggregate_grumpy_page_reviews(
+        source_pages,
+        original["FULL_ARTIFACTS"],
+        dispatch["page_reviews"],
+    )
+    return {
+        "packets": packets,
+        "selected_budget": selected_budget,
+        "dispatch": dispatch,
+        "aggregate": aggregate,
+    }
 
 
 def is_context_failure(proc: subprocess.CompletedProcess[str], lane_raw: Path) -> bool:
@@ -7486,6 +8782,7 @@ def final_review_decision(
     grumpy_decision: str,
     grumpy_blocking_findings: int | None = None,
     failed_inline_doc: bool,
+    failed_cleanup: bool = False,
 ) -> tuple[str, list[str]]:
     # Inline documentation is a required review lane for code packets. If it
     # fails, the overall review is incomplete even when SDLC and Grumpy are clean.
@@ -7507,6 +8804,7 @@ def final_review_decision(
         insufficient_sdlc
         or failed_sdlc
         or failed_inline_doc
+        or failed_cleanup
         or grumpy_returncode != 0
         or grumpy_parse_error
         or not grumpy_route_receipts_valid
@@ -7524,6 +8822,8 @@ def final_review_decision(
         reasons.append("at least one SDLC lane failed to complete")
     if failed_inline_doc:
         reasons.append("inline documentation pass did not complete cleanly")
+    if failed_cleanup:
+        reasons.append("temporary evidence cleanup did not complete with verified exact absence")
     if grumpy_parse_error:
         reasons.append("Grumpy final result was invalid or incomplete")
     if not valid_grumpy_decision:
@@ -7670,7 +8970,7 @@ def main() -> int:
         ]
         try:
             local_router_preflight = validate_local_router_token_capacity(requested_budgets)
-            local_router_preflight["review_count_interface"] = validate_local_router_review_count_interface()
+            local_router_preflight["model_check_interface"] = validate_local_router_model_check_interface()
         except ValueError as exc:
             raise SystemExit(f"local router preflight failed before evidence-pointer writes: {exc}") from exc
 
@@ -7695,7 +8995,40 @@ def main() -> int:
         effective_lane_review_chars = require_inline_grumpy_source(original, effective_lane_review_chars)
     except ValueError as exc:
         raise SystemExit(f"source-complete Grumpy preflight failed before evidence writes: {exc}") from exc
-    original = ensure_temporary_evidence_pointer(original, effective_lane_review_chars)
+
+    base_prompt = Path(str(config.get("base_prompt") or RUNTIME_ROOT / "prompts" / "adversarial_code_checker_prompt_v2_draft.md"))
+    auto_selected_lanes = [] if args.disable_auto_superpowers else auto_select_review_lanes(config, original, args.sdlc_lanes)
+    requested_lane_text = args.sdlc_lanes
+    if auto_selected_lanes:
+        requested_lane_text = merge_auto_selected_lane_request(requested_lane_text, auto_selected_lanes)
+    lanes = sdlc_lanes(config, requested_lane_text)
+    if not lanes:
+        raise SystemExit("no enabled SDLC lanes selected")
+    try:
+        preflight_all_lane_source_packets_before_pointer(
+            original, lanes, effective_lane_review_chars
+        )
+    except ValueError as exc:
+        raise SystemExit(f"review source preflight failed before evidence-pointer writes: {exc}") from exc
+
+    original_provenance = original.get("PROVENANCE") if isinstance(original.get("PROVENANCE"), dict) else {}
+    pointer_lifetime_required = bool(
+        isinstance(original.get("FULL_ARTIFACTS"), list)
+        or original_provenance.get("require_temporary_evidence_pointer") is True
+        or isinstance(original_provenance.get("temporary_evidence_pointer"), dict)
+    )
+    pointer_run_lock_fd: int | None = None
+    pointer_run_lock_path = ""
+    if pointer_lifetime_required:
+        try:
+            pointer_run_lock_fd, pointer_run_lock_path = acquire_temporary_evidence_run_lock()
+        except (OSError, RuntimeError) as exc:
+            raise SystemExit(f"temporary evidence run lock failed before pointer writes: {exc}") from exc
+    original = ensure_temporary_evidence_pointer(
+        original,
+        effective_lane_review_chars,
+        cleanup_receipt_path=args.raw_dir / "temporary_evidence_cleanup.json",
+    )
     pointer = (
         original.get("PROVENANCE", {}).get("temporary_evidence_pointer")
         if isinstance(original.get("PROVENANCE"), dict)
@@ -7722,10 +9055,10 @@ def main() -> int:
         )
     except ValueError as exc:
         raise SystemExit(f"complete source-page sequence failed validation: {exc}") from exc
-    # Grumpy is a final evidence adjudicator. The preceding SDLC and Solid
-    # Snake lanes review every hydrated source page; Grumpy receives their full
-    # per-page findings, exact coverage ledger, and local route receipts. Do
-    # not attach page zero as though it represented the complete source set.
+    # Grumpy is a final evidence adjudicator. Full-source lanes review every
+    # hydrated page; Solid Snake reviews only its explicit, byte-attested focus
+    # excerpts under the skill's 12 KiB cap. Grumpy receives both coverage
+    # ledgers and their local route receipts; neither scope is overstated.
     authoritative_grumpy_packet = snapshot_authoritative_grumpy_packet(original)
     # The complete evidence index has an indivisible fixed-row floor.  A
     # static Grumpy field budget can fall below that floor once the verified
@@ -7738,15 +9071,6 @@ def main() -> int:
             original.get("DIFF_OR_FILES", ""), pointer
         ),
     )
-
-    base_prompt = Path(str(config.get("base_prompt") or RUNTIME_ROOT / "prompts" / "adversarial_code_checker_prompt_v2_draft.md"))
-    auto_selected_lanes = [] if args.disable_auto_superpowers else auto_select_review_lanes(config, original, args.sdlc_lanes)
-    requested_lane_text = args.sdlc_lanes
-    if auto_selected_lanes:
-        requested_lane_text = merge_auto_selected_lane_request(requested_lane_text, auto_selected_lanes)
-    lanes = sdlc_lanes(config, requested_lane_text)
-    if not lanes:
-        raise SystemExit("no enabled SDLC lanes selected")
 
     try:
         preflight_all_lane_source_packets(
@@ -7846,12 +9170,16 @@ def main() -> int:
                 proc = subprocess.run(cmd + child_mode_args(args), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
                 lane_stderr.write_text(proc.stderr, encoding="utf-8")
                 dispatched_review_call_count += 1
-                chunk_route_receipts.append(route_receipt_for_dispatch_attempt(
+                initial_receipt = route_receipt_for_dispatch_attempt(
                     lane_output,
                     lane_id=lane_id,
                     source_page=source_page,
                     attempt="initial",
-                ))
+                )
+                focus_scope = lane_packet.get("SOLID_SNAKE_SCOPE")
+                if lane_id == SOLID_SNAKE_LANE_ID and isinstance(focus_scope, dict):
+                    initial_receipt["focus_scope_id"] = str(focus_scope.get("scope_id") or "")
+                chunk_route_receipts.append(initial_receipt)
                 retry_note = ""
                 if proc.returncode != 0 and (
                     is_context_failure(proc, lane_raw)
@@ -7905,12 +9233,16 @@ def main() -> int:
                     chunk_raw_paths.append(str(lane_raw))
                     chunk_stderr_paths.append(str(lane_stderr))
                     dispatched_review_call_count += 1
-                    chunk_route_receipts.append(route_receipt_for_dispatch_attempt(
+                    retry_receipt = route_receipt_for_dispatch_attempt(
                         lane_output,
                         lane_id=lane_id,
                         source_page=source_page,
                         attempt="compact_retry",
-                    ))
+                    )
+                    retry_scope = retry_lane_packet.get("SOLID_SNAKE_SCOPE")
+                    if lane_id == SOLID_SNAKE_LANE_ID and isinstance(retry_scope, dict):
+                        retry_receipt["focus_scope_id"] = str(retry_scope.get("scope_id") or "")
+                    chunk_route_receipts.append(retry_receipt)
                 def parse_lane_output(output_path: Path) -> tuple[dict[str, Any] | None, str]:
                     if proc.returncode != 0:
                         return None, ""
@@ -8010,12 +9342,16 @@ def main() -> int:
                         check=False,
                     )
                     dispatched_review_call_count += 1
-                    chunk_route_receipts.append(route_receipt_for_dispatch_attempt(
+                    repair_receipt = route_receipt_for_dispatch_attempt(
                         repair_output,
                         lane_id=lane_id,
                         source_page=source_page,
                         attempt=f"targeted_repair_{repair_attempts_used}",
-                    ))
+                    )
+                    repair_scope = repaired_lane_packet.get("SOLID_SNAKE_SCOPE")
+                    if lane_id == SOLID_SNAKE_LANE_ID and isinstance(repair_scope, dict):
+                        repair_receipt["focus_scope_id"] = str(repair_scope.get("scope_id") or "")
+                    chunk_route_receipts.append(repair_receipt)
                     repair_stderr.write_text(repair_proc.stderr, encoding="utf-8")
                     chunk_input_paths.append(str(repair_input))
                     chunk_output_paths.append(str(repair_output))
@@ -8161,6 +9497,11 @@ def main() -> int:
                     else "lane did not complete cleanly"
                 )
                 chunk_summaries.append(f"- High @ review coverage: lane failed or produced unusable output | fix: {reason[:140]}")
+            is_solid_snake_focus = (
+                lane_id == SOLID_SNAKE_LANE_ID
+                and bool(lane_packets)
+                and all(isinstance(packet.get("SOLID_SNAKE_SCOPE"), dict) for packet in lane_packets)
+            )
             covered_page_indices = [
                 int(receipt["page_index"])
                 for receipt in (source_page_receipt(page) for page in lane_source_pages)
@@ -8168,35 +9509,86 @@ def main() -> int:
             ]
             expected_page_indices = list(range(len(source_pages)))
             expected_call_page_receipts = [source_page_receipt(page) for page in lane_source_pages]
-            route_receipt_pages_aligned = route_receipt_pages_cover_plan(
-                lane_route_receipts,
-                expected_call_page_receipts,
-            )
-            lane_page_coverage = {
-                "expected_page_count": len(source_pages),
-                "covered_page_indices": covered_page_indices,
-                "expected_source_review_packet_count": len(lane_packets),
-                "dispatched_review_call_count": dispatched_review_call_count,
-                "expected_route_receipt_count": dispatched_review_call_count,
-                "completed_review_call_count": len(lane_route_receipts),
-                "local_route_receipts_valid": (
+            if is_solid_snake_focus:
+                expected_focus_scope_ids = [
+                    str(packet["SOLID_SNAKE_SCOPE"].get("scope_id") or "")
+                    for packet in lane_packets
+                ]
+                receipt_focus_scope_ids = [
+                    str(receipt.get("focus_scope_id") or "") for receipt in lane_route_receipts
+                ]
+                route_receipts_aligned = bool(expected_focus_scope_ids) and all(
+                    scope_id in expected_focus_scope_ids for scope_id in receipt_focus_scope_ids
+                ) and set(expected_focus_scope_ids).issubset(set(receipt_focus_scope_ids))
+                focus_manifest_hashes = {
+                    str(packet["SOLID_SNAKE_SCOPE"].get("manifest_sha256") or "")
+                    for packet in lane_packets
+                }
+                focus_manifest_sha256 = (
+                    next(iter(focus_manifest_hashes))
+                    if len(focus_manifest_hashes) == 1 else ""
+                )
+                local_receipts_valid = (
                     len(lane_route_receipts) == dispatched_review_call_count
                     and all(local_route_receipt_valid(item) for item in lane_route_receipts)
-                ),
-                "route_receipt_pages_aligned": route_receipt_pages_aligned,
-                "complete": (
-                    covered_page_indices == expected_page_indices
-                    and len(lane_route_receipts) == dispatched_review_call_count
+                )
+                lane_page_coverage = {
+                    "coverage_mode": "focused_source_excerpts",
+                    "expected_page_count": len(source_pages),
+                    "covered_page_indices": [],
+                    "expected_focus_scope_ids": expected_focus_scope_ids,
+                    "covered_focus_scope_ids": sorted(set(receipt_focus_scope_ids)),
+                    "focus_manifest_sha256": focus_manifest_sha256,
+                    "expected_source_review_packet_count": len(lane_packets),
+                    "dispatched_review_call_count": dispatched_review_call_count,
+                    "expected_route_receipt_count": dispatched_review_call_count,
+                    "completed_review_call_count": len(lane_route_receipts),
+                    "local_route_receipts_valid": local_receipts_valid,
+                    "route_receipt_scopes_aligned": route_receipts_aligned,
+                    "complete": (
+                        len(focus_manifest_hashes) == 1
+                        and bool(focus_manifest_sha256)
+                        and len(lane_route_receipts) == dispatched_review_call_count
+                        and local_receipts_valid
+                        and route_receipts_aligned
+                    ),
+                }
+            else:
+                route_receipts_aligned = route_receipt_pages_cover_plan(
+                    lane_route_receipts,
+                    expected_call_page_receipts,
+                )
+                local_receipts_valid = (
+                    len(lane_route_receipts) == dispatched_review_call_count
                     and all(local_route_receipt_valid(item) for item in lane_route_receipts)
-                    and route_receipt_pages_aligned
-                ),
-            }
+                )
+                lane_page_coverage = {
+                    "coverage_mode": "full_source_pages",
+                    "expected_page_count": len(source_pages),
+                    "covered_page_indices": covered_page_indices,
+                    "expected_source_review_packet_count": len(lane_packets),
+                    "dispatched_review_call_count": dispatched_review_call_count,
+                    "expected_route_receipt_count": dispatched_review_call_count,
+                    "completed_review_call_count": len(lane_route_receipts),
+                    "local_route_receipts_valid": local_receipts_valid,
+                    "route_receipt_pages_aligned": route_receipts_aligned,
+                    "complete": (
+                        covered_page_indices == expected_page_indices
+                        and len(lane_route_receipts) == dispatched_review_call_count
+                        and local_receipts_valid
+                        and route_receipts_aligned
+                    ),
+                }
             if not lane_page_coverage["complete"]:
                 lane_failed = True
                 coverage_blocking = True
-                lane_page_coverage["blocker"] = "source pages or their local route receipts are incomplete"
+                lane_page_coverage["blocker"] = (
+                    "focused excerpt scopes or their local route receipts are incomplete"
+                    if is_solid_snake_focus
+                    else "source pages or their local route receipts are incomplete"
+                )
                 chunk_summaries.append(
-                    "- High @ source-page coverage: source-page identity does not align with every dispatched request | fix: rebuild the complete ordered page and route-receipt ledger"
+                    "- High @ review coverage: focused excerpts or complete source pages do not align with every dispatched request | fix: rebuild the exact source-scope and route-receipt ledger"
                 )
             if lane_failed and lane_decision != "block":
                 lane_decision = "insufficient_evidence"
@@ -8230,92 +9622,96 @@ def main() -> int:
                     "blocker": repair_blocker,
                 },
             })
-        grumpy_packet = build_grumpy_packet(
-            authoritative_grumpy_packet,
-            lane_results,
-            effective_grumpy_diff_chars,
-            args.grumpy_tests_chars,
-            args.grumpy_constraints_chars,
-            include_source_page=False,
-            source_page_review_plan=(
-                [source_page_receipt(page) for page in source_pages]
-                if source_pages else [source_page_receipt(None)]
-            ),
-        )
-        try:
-            grumpy_packet, selected_grumpy_review_chars = compatible_grumpy_packet_for_budget(
-                grumpy_packet,
-                effective_grumpy_review_chars,
+        grumpy_page_aggregate = None
+        if source_pages:
+            try:
+                grumpy_page_run = run_grumpy_source_page_reviews(
+                    original,
+                    lane_results,
+                    source_pages,
+                    requested_budget=effective_grumpy_review_chars,
+                    max_diff_chars=effective_grumpy_diff_chars,
+                    max_tests_chars=args.grumpy_tests_chars,
+                    max_constraints_chars=args.grumpy_constraints_chars,
+                    pointer_already_verified=(
+                        isinstance(original.get("PROVENANCE"), dict)
+                        and original["PROVENANCE"].get("pointer_verified") is True
+                    ),
+                    verified_source_packet_sha256=hydrated_packet_sha256,
+                    launcher=args.grumpy_launcher,
+                    tmp_dir=tmp_path,
+                    raw_dir=args.raw_dir,
+                    evidence_poll_s=args.evidence_poll_s,
+                    max_tokens=args.grumpy_max_tokens,
+                    response_schema_file=DEFAULT_GRUMPY_RESPONSE_SCHEMA,
+                    child_args=child_mode_args(args),
+                )
+                grumpy_packets = grumpy_page_run["packets"]
+                grumpy_page_dispatch = grumpy_page_run["dispatch"]
+                grumpy_page_aggregate = grumpy_page_run["aggregate"]
+                selected_grumpy_review_chars = grumpy_page_run["selected_budget"]
+                effective_grumpy_review_chars = max(
+                    effective_grumpy_review_chars, selected_grumpy_review_chars
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                grumpy_packets = []
+                grumpy_page_dispatch = {
+                    "page_reviews": [], "dispatch_count": 0, "route_receipts": [],
+                    "packet_paths": [], "output_paths": [], "raw_paths": [],
+                    "stderr_paths": [], "stderr_preview": "",
+                }
+                grumpy_page_aggregate = {
+                    "decision": "insufficient_evidence",
+                    "blocking_findings": 0,
+                    "coverage_complete": False,
+                    "source_page_coverage": source_page_sequence_coverage,
+                    "page_results": [],
+                    "problems": [f"source-complete Grumpy handoff failed: {type(exc).__name__}: {exc}"],
+                }
+            grumpy_packet = grumpy_packets[0] if grumpy_packets else {}
+            grumpy_packet_path = args.raw_dir / "grumpy_review_packet.source-page-plan.json"
+            grumpy_packet_evidence_path = grumpy_packet_path
+            write_json(grumpy_packet_path, {
+                "source_page_count": len(source_pages),
+                "source_pages": [source_page_receipt(page) for page in source_pages],
+                "page_packet_paths": grumpy_page_dispatch["packet_paths"],
+                "coverage_complete": grumpy_page_aggregate["coverage_complete"],
+            })
+            grumpy_output = args.raw_dir / "grumpy_final.page-aggregate.result.json"
+            grumpy_raw = args.raw_dir / "grumpy_final.page-aggregate.raw.txt"
+            grumpy_stderr = args.raw_dir / "grumpy_final.page-aggregate.stderr.txt"
+            write_json(grumpy_output, grumpy_page_aggregate)
+            grumpy_output_paths = list(grumpy_page_dispatch["output_paths"])
+            grumpy_raw_paths = list(grumpy_page_dispatch["raw_paths"])
+            grumpy_stderr_paths = list(grumpy_page_dispatch["stderr_paths"])
+            grumpy_raw.write_text("\n".join(grumpy_raw_paths) + "\n", encoding="utf-8")
+            grumpy_stderr.write_text(
+                grumpy_page_dispatch["stderr_preview"] or "source-page Grumpy dispatch completed\n",
+                encoding="utf-8",
             )
-            effective_grumpy_review_chars = max(
-                effective_grumpy_review_chars,
-                selected_grumpy_review_chars,
+            grumpy_route_receipts = list(grumpy_page_dispatch["route_receipts"])
+            grumpy_dispatch_count = int(grumpy_page_dispatch["dispatch_count"])
+            grumpy_proc = subprocess.CompletedProcess(
+                args=[str(args.grumpy_launcher)],
+                returncode=0 if grumpy_page_aggregate["coverage_complete"] else 1,
+                stdout="",
+                stderr=grumpy_page_dispatch["stderr_preview"],
             )
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from exc
-        grumpy_packet_path = tmp_path / "grumpy_review_packet.json"
-        grumpy_packet_evidence_path = args.raw_dir / "grumpy_review_packet.json"
-        write_json(grumpy_packet_path, grumpy_packet)
-        write_json(grumpy_packet_evidence_path, grumpy_packet)
-        compact_grumpy_prompt = write_compact_grumpy_prompt(tmp_path)
-        grumpy_output = args.raw_dir / "grumpy_final.result.json"
-        grumpy_raw = args.raw_dir / "grumpy_final.raw.txt"
-        grumpy_stderr = args.raw_dir / "grumpy_final.stderr.txt"
-        grumpy_route_path = args.raw_dir / "grumpy_final.route.json"
-        grumpy_output_paths = [str(grumpy_output)]
-        grumpy_raw_paths = [str(grumpy_raw)]
-        grumpy_stderr_paths = [str(grumpy_stderr)]
-        grumpy_route_receipts: list[dict[str, Any]] = []
-        grumpy_dispatch_count = 0
-        grumpy_cmd = [
-            str(args.grumpy_launcher),
-            "--input",
-            str(grumpy_packet_path),
-            "--output",
-            str(grumpy_output),
-            "--raw-output",
-            str(grumpy_raw),
-            "--route-receipt-output",
-            str(grumpy_route_path),
-            "--evidence-poll-s",
-            str(args.evidence_poll_s),
-            "--max-tokens",
-            str(args.grumpy_max_tokens),
-            "--max-review-chars",
-            str(effective_grumpy_review_chars),
-            "--prompt-file",
-            str(compact_grumpy_prompt),
-            "--response-schema-file",
-            str(DEFAULT_GRUMPY_RESPONSE_SCHEMA),
-            "--model",
-            DEFAULT_GRUMPY_MODEL,
-        ]
-        grumpy_output.unlink(missing_ok=True)
-        grumpy_raw.unlink(missing_ok=True)
-        grumpy_route_path.unlink(missing_ok=True)
-        grumpy_proc = subprocess.run(grumpy_cmd + child_mode_args(args), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-        grumpy_dispatch_count += 1
-        grumpy_route_receipts.append(route_receipt_for_dispatch_attempt(
-            grumpy_output,
-            lane_id="grumpy_final",
-            source_page=None,
-            attempt="initial",
-            route_path=grumpy_route_path,
-        ))
-        grumpy_stderr.write_text(grumpy_proc.stderr, encoding="utf-8")
-        grumpy_retry_note = ""
-        if grumpy_proc.returncode != 0 and (
-            is_context_failure(grumpy_proc, grumpy_raw)
-            or is_output_contract_failure(grumpy_proc, grumpy_raw)
-        ):
-            grumpy_retry_note = "retried with bounded compact-context/schema repair"
-            retry_packet = build_grumpy_packet(
+            grumpy_result = None
+            grumpy_parse_error = (
+                "" if grumpy_page_aggregate["coverage_complete"]
+                else "; ".join(grumpy_page_aggregate["problems"])
+            )
+            grumpy_retry_note = ""
+            grumpy_transport_repair_note = ""
+            grumpy_transport_resolution_verified = False
+        else:
+            grumpy_packet = build_grumpy_packet(
                 authoritative_grumpy_packet,
                 lane_results,
-                args.grumpy_retry_diff_chars,
-                args.grumpy_retry_tests_chars,
-                args.grumpy_retry_constraints_chars,
-                include_stderr_preview=False,
+                effective_grumpy_diff_chars,
+                args.grumpy_tests_chars,
+                args.grumpy_constraints_chars,
                 include_source_page=False,
                 source_page_review_plan=(
                     [source_page_receipt(page) for page in source_pages]
@@ -8323,147 +9719,227 @@ def main() -> int:
                 ),
             )
             try:
-                retry_packet, selected_grumpy_retry_review_chars = compatible_grumpy_packet_for_budget(
-                    retry_packet,
-                    effective_grumpy_retry_review_chars,
+                grumpy_packet, selected_grumpy_review_chars = compatible_grumpy_packet_for_budget(
+                    grumpy_packet,
+                    effective_grumpy_review_chars,
                 )
-                effective_grumpy_retry_review_chars = max(
-                    effective_grumpy_retry_review_chars,
-                    selected_grumpy_retry_review_chars,
+                effective_grumpy_review_chars = max(
+                    effective_grumpy_review_chars,
+                    selected_grumpy_review_chars,
                 )
             except ValueError as exc:
                 raise SystemExit(str(exc)) from exc
-            write_json(grumpy_packet_path, retry_packet)
-            write_json(args.raw_dir / "grumpy_review_packet.retry.json", retry_packet)
-            compact_grumpy_prompt = write_compact_grumpy_retry_prompt(tmp_path)
-            retry_grumpy_output = args.raw_dir / "grumpy_final.retry.result.json"
-            retry_grumpy_raw = args.raw_dir / "grumpy_final.retry.raw.txt"
-            retry_grumpy_stderr = args.raw_dir / "grumpy_final.retry.stderr.txt"
-            retry_grumpy_route_path = args.raw_dir / "grumpy_final.retry.route.json"
-            retry_grumpy_output.unlink(missing_ok=True)
-            retry_grumpy_raw.unlink(missing_ok=True)
-            retry_grumpy_route_path.unlink(missing_ok=True)
-            grumpy_retry_cmd = [
-                str(args.checker),
+            grumpy_packet_path = tmp_path / "grumpy_review_packet.json"
+            grumpy_packet_evidence_path = args.raw_dir / "grumpy_review_packet.json"
+            write_json(grumpy_packet_path, grumpy_packet)
+            write_json(grumpy_packet_evidence_path, grumpy_packet)
+            compact_grumpy_prompt = write_compact_grumpy_prompt(tmp_path)
+            grumpy_output = args.raw_dir / "grumpy_final.result.json"
+            grumpy_raw = args.raw_dir / "grumpy_final.raw.txt"
+            grumpy_stderr = args.raw_dir / "grumpy_final.stderr.txt"
+            grumpy_route_path = args.raw_dir / "grumpy_final.route.json"
+            grumpy_output_paths = [str(grumpy_output)]
+            grumpy_raw_paths = [str(grumpy_raw)]
+            grumpy_stderr_paths = [str(grumpy_stderr)]
+            grumpy_route_receipts: list[dict[str, Any]] = []
+            grumpy_dispatch_count = 0
+            grumpy_cmd = [
+                str(args.grumpy_launcher),
                 "--input",
                 str(grumpy_packet_path),
                 "--output",
-                str(retry_grumpy_output),
+                str(grumpy_output),
                 "--raw-output",
-                str(retry_grumpy_raw),
+                str(grumpy_raw),
                 "--route-receipt-output",
-                str(retry_grumpy_route_path),
+                str(grumpy_route_path),
+                "--evidence-poll-s",
+                str(args.evidence_poll_s),
+                "--max-tokens",
+                str(args.grumpy_max_tokens),
+                "--max-review-chars",
+                str(effective_grumpy_review_chars),
                 "--prompt-file",
                 str(compact_grumpy_prompt),
-                "--evidence-poll-s",
-                str(args.evidence_poll_s),
-                "--max-tokens",
-                str(args.grumpy_retry_max_tokens),
-                "--max-review-chars",
-                str(effective_grumpy_retry_review_chars),
                 "--response-schema-file",
                 str(DEFAULT_GRUMPY_RESPONSE_SCHEMA),
                 "--model",
                 DEFAULT_GRUMPY_MODEL,
             ]
-            grumpy_proc = subprocess.run(grumpy_retry_cmd + child_mode_args(args), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+            grumpy_output.unlink(missing_ok=True)
+            grumpy_raw.unlink(missing_ok=True)
+            grumpy_route_path.unlink(missing_ok=True)
+            grumpy_proc = subprocess.run(grumpy_cmd + child_mode_args(args), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
             grumpy_dispatch_count += 1
             grumpy_route_receipts.append(route_receipt_for_dispatch_attempt(
-                retry_grumpy_output,
+                grumpy_output,
                 lane_id="grumpy_final",
                 source_page=None,
-                attempt="compact_retry",
-                route_path=retry_grumpy_route_path,
+                attempt="initial",
+                route_path=grumpy_route_path,
             ))
-            retry_grumpy_stderr.write_text(grumpy_proc.stderr, encoding="utf-8")
-            grumpy_output = retry_grumpy_output
-            grumpy_raw = retry_grumpy_raw
-            grumpy_stderr = retry_grumpy_stderr
-            grumpy_output_paths.append(str(grumpy_output))
-            grumpy_raw_paths.append(str(grumpy_raw))
-            grumpy_stderr_paths.append(str(grumpy_stderr))
-        grumpy_parse_error = ""
-        grumpy_result = None
-        if grumpy_proc.returncode == 0:
-            grumpy_result, grumpy_parse_error = load_json_or_error(grumpy_output)
-        grumpy_transport_repair_note = ""
-        if (
-            grumpy_proc.returncode == 0
-            and not grumpy_parse_error
-            and pointer_only_evidence_block(grumpy_result, grumpy_packet)
-        ):
-            grumpy_transport_repair_note = (
-                "retried once after Grumpy contradicted verified pointer-backed evidence transport"
-            )
-            repair_prompt = write_pointer_transport_repair_prompt(tmp_path)
-            repair_packet_path = args.raw_dir / "grumpy_review_packet.pointer-transport-repair.json"
-            write_json(repair_packet_path, grumpy_packet)
-            pointer_repair_output = args.raw_dir / "grumpy_final.pointer-transport-repair.result.json"
-            pointer_repair_raw = args.raw_dir / "grumpy_final.pointer-transport-repair.raw.txt"
-            pointer_repair_stderr = args.raw_dir / "grumpy_final.pointer-transport-repair.stderr.txt"
-            pointer_repair_route_path = args.raw_dir / "grumpy_final.pointer-transport-repair.route.json"
-            pointer_repair_output.unlink(missing_ok=True)
-            pointer_repair_raw.unlink(missing_ok=True)
-            pointer_repair_route_path.unlink(missing_ok=True)
-            repair_cmd = [
-                str(args.checker),
-                "--input",
-                str(repair_packet_path),
-                "--output",
-                str(pointer_repair_output),
-                "--raw-output",
-                str(pointer_repair_raw),
-                "--route-receipt-output",
-                str(pointer_repair_route_path),
-                "--prompt-file",
-                str(repair_prompt),
-                "--evidence-poll-s",
-                str(args.evidence_poll_s),
-                "--max-tokens",
-                str(args.grumpy_retry_max_tokens),
-                "--max-review-chars",
-                str(effective_grumpy_retry_review_chars),
-                "--response-schema-file",
-                str(DEFAULT_GRUMPY_RESPONSE_SCHEMA),
-                "--model",
-                DEFAULT_GRUMPY_MODEL,
-            ]
-            grumpy_proc = subprocess.run(
-                repair_cmd + child_mode_args(args),
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                check=False,
-            )
-            grumpy_dispatch_count += 1
-            grumpy_route_receipts.append(route_receipt_for_dispatch_attempt(
-                pointer_repair_output,
-                lane_id="grumpy_final",
-                source_page=None,
-                attempt="pointer_transport_repair",
-                route_path=pointer_repair_route_path,
-            ))
-            pointer_repair_stderr.write_text(grumpy_proc.stderr, encoding="utf-8")
-            grumpy_output = pointer_repair_output
-            grumpy_raw = pointer_repair_raw
-            grumpy_stderr = pointer_repair_stderr
-            grumpy_output_paths.append(str(grumpy_output))
-            grumpy_raw_paths.append(str(grumpy_raw))
-            grumpy_stderr_paths.append(str(grumpy_stderr))
+            grumpy_stderr.write_text(grumpy_proc.stderr, encoding="utf-8")
+            grumpy_retry_note = ""
+            if grumpy_proc.returncode != 0 and (
+                is_context_failure(grumpy_proc, grumpy_raw)
+                or is_output_contract_failure(grumpy_proc, grumpy_raw)
+            ):
+                grumpy_retry_note = "retried with bounded compact-context/schema repair"
+                retry_packet = build_grumpy_packet(
+                    authoritative_grumpy_packet,
+                    lane_results,
+                    args.grumpy_retry_diff_chars,
+                    args.grumpy_retry_tests_chars,
+                    args.grumpy_retry_constraints_chars,
+                    include_stderr_preview=False,
+                    include_source_page=False,
+                    source_page_review_plan=(
+                        [source_page_receipt(page) for page in source_pages]
+                        if source_pages else [source_page_receipt(None)]
+                    ),
+                )
+                try:
+                    retry_packet, selected_grumpy_retry_review_chars = compatible_grumpy_packet_for_budget(
+                        retry_packet,
+                        effective_grumpy_retry_review_chars,
+                    )
+                    effective_grumpy_retry_review_chars = max(
+                        effective_grumpy_retry_review_chars,
+                        selected_grumpy_retry_review_chars,
+                    )
+                except ValueError as exc:
+                    raise SystemExit(str(exc)) from exc
+                write_json(grumpy_packet_path, retry_packet)
+                write_json(args.raw_dir / "grumpy_review_packet.retry.json", retry_packet)
+                compact_grumpy_prompt = write_compact_grumpy_retry_prompt(tmp_path)
+                retry_grumpy_output = args.raw_dir / "grumpy_final.retry.result.json"
+                retry_grumpy_raw = args.raw_dir / "grumpy_final.retry.raw.txt"
+                retry_grumpy_stderr = args.raw_dir / "grumpy_final.retry.stderr.txt"
+                retry_grumpy_route_path = args.raw_dir / "grumpy_final.retry.route.json"
+                retry_grumpy_output.unlink(missing_ok=True)
+                retry_grumpy_raw.unlink(missing_ok=True)
+                retry_grumpy_route_path.unlink(missing_ok=True)
+                grumpy_retry_cmd = [
+                    str(args.checker),
+                    "--input",
+                    str(grumpy_packet_path),
+                    "--output",
+                    str(retry_grumpy_output),
+                    "--raw-output",
+                    str(retry_grumpy_raw),
+                    "--route-receipt-output",
+                    str(retry_grumpy_route_path),
+                    "--prompt-file",
+                    str(compact_grumpy_prompt),
+                    "--evidence-poll-s",
+                    str(args.evidence_poll_s),
+                    "--max-tokens",
+                    str(args.grumpy_retry_max_tokens),
+                    "--max-review-chars",
+                    str(effective_grumpy_retry_review_chars),
+                    "--response-schema-file",
+                    str(DEFAULT_GRUMPY_RESPONSE_SCHEMA),
+                    "--model",
+                    DEFAULT_GRUMPY_MODEL,
+                ]
+                grumpy_proc = subprocess.run(grumpy_retry_cmd + child_mode_args(args), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+                grumpy_dispatch_count += 1
+                grumpy_route_receipts.append(route_receipt_for_dispatch_attempt(
+                    retry_grumpy_output,
+                    lane_id="grumpy_final",
+                    source_page=None,
+                    attempt="compact_retry",
+                    route_path=retry_grumpy_route_path,
+                ))
+                retry_grumpy_stderr.write_text(grumpy_proc.stderr, encoding="utf-8")
+                grumpy_output = retry_grumpy_output
+                grumpy_raw = retry_grumpy_raw
+                grumpy_stderr = retry_grumpy_stderr
+                grumpy_output_paths.append(str(grumpy_output))
+                grumpy_raw_paths.append(str(grumpy_raw))
+                grumpy_stderr_paths.append(str(grumpy_stderr))
             grumpy_parse_error = ""
             grumpy_result = None
             if grumpy_proc.returncode == 0:
                 grumpy_result, grumpy_parse_error = load_json_or_error(grumpy_output)
+            grumpy_transport_repair_note = ""
+            if (
+                grumpy_proc.returncode == 0
+                and not grumpy_parse_error
+                and pointer_only_evidence_block(grumpy_result, grumpy_packet)
+            ):
+                grumpy_transport_repair_note = (
+                    "retried once after Grumpy contradicted verified pointer-backed evidence transport"
+                )
+                repair_prompt = write_pointer_transport_repair_prompt(tmp_path)
+                repair_packet_path = args.raw_dir / "grumpy_review_packet.pointer-transport-repair.json"
+                write_json(repair_packet_path, grumpy_packet)
+                pointer_repair_output = args.raw_dir / "grumpy_final.pointer-transport-repair.result.json"
+                pointer_repair_raw = args.raw_dir / "grumpy_final.pointer-transport-repair.raw.txt"
+                pointer_repair_stderr = args.raw_dir / "grumpy_final.pointer-transport-repair.stderr.txt"
+                pointer_repair_route_path = args.raw_dir / "grumpy_final.pointer-transport-repair.route.json"
+                pointer_repair_output.unlink(missing_ok=True)
+                pointer_repair_raw.unlink(missing_ok=True)
+                pointer_repair_route_path.unlink(missing_ok=True)
+                repair_cmd = [
+                    str(args.checker),
+                    "--input",
+                    str(repair_packet_path),
+                    "--output",
+                    str(pointer_repair_output),
+                    "--raw-output",
+                    str(pointer_repair_raw),
+                    "--route-receipt-output",
+                    str(pointer_repair_route_path),
+                    "--prompt-file",
+                    str(repair_prompt),
+                    "--evidence-poll-s",
+                    str(args.evidence_poll_s),
+                    "--max-tokens",
+                    str(args.grumpy_retry_max_tokens),
+                    "--max-review-chars",
+                    str(effective_grumpy_retry_review_chars),
+                    "--response-schema-file",
+                    str(DEFAULT_GRUMPY_RESPONSE_SCHEMA),
+                    "--model",
+                    DEFAULT_GRUMPY_MODEL,
+                ]
+                grumpy_proc = subprocess.run(
+                    repair_cmd + child_mode_args(args),
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+                grumpy_dispatch_count += 1
+                grumpy_route_receipts.append(route_receipt_for_dispatch_attempt(
+                    pointer_repair_output,
+                    lane_id="grumpy_final",
+                    source_page=None,
+                    attempt="pointer_transport_repair",
+                    route_path=pointer_repair_route_path,
+                ))
+                pointer_repair_stderr.write_text(grumpy_proc.stderr, encoding="utf-8")
+                grumpy_output = pointer_repair_output
+                grumpy_raw = pointer_repair_raw
+                grumpy_stderr = pointer_repair_stderr
+                grumpy_output_paths.append(str(grumpy_output))
+                grumpy_raw_paths.append(str(grumpy_raw))
+                grumpy_stderr_paths.append(str(grumpy_stderr))
+                grumpy_parse_error = ""
+                grumpy_result = None
+                if grumpy_proc.returncode == 0:
+                    grumpy_result, grumpy_parse_error = load_json_or_error(grumpy_output)
 
-        # Apply the same typed, per-finding transport disposition after the
-        # optional Grumpy repair. A real test/security blocker must remain;
-        # only a finding whose requested fix is already satisfied by the
-        # verified pointer/page receipt may be cleared.
-        grumpy_transport_resolution_verified = False
-        if grumpy_proc.returncode == 0 and not grumpy_parse_error:
-            if resolve_verified_pointer_transport_block(grumpy_result, grumpy_packet):
-                grumpy_transport_resolution_verified = True
-                write_json(grumpy_output, grumpy_result)
+            # Apply the same typed, per-finding transport disposition after the
+            # optional Grumpy repair. A real test/security blocker must remain;
+            # only a finding whose requested fix is already satisfied by the
+            # verified pointer/page receipt may be cleared.
+            grumpy_transport_resolution_verified = False
+            if grumpy_proc.returncode == 0 and not grumpy_parse_error:
+                if resolve_verified_pointer_transport_block(grumpy_result, grumpy_packet):
+                    grumpy_transport_resolution_verified = True
+                    write_json(grumpy_output, grumpy_result)
 
         inline_doc_output = args.raw_dir / "inline_documentation.result.json"
         inline_doc_raw = args.raw_dir / "inline_documentation.raw.txt"
@@ -8609,6 +10085,15 @@ def main() -> int:
                 encoding="utf-8",
             )
 
+    cleanup_receipt = finalize_temporary_evidence_cleanup(
+        pointer,
+        args.raw_dir / "temporary_evidence_cleanup.json",
+    )
+    failed_cleanup = cleanup_receipt.get("status") not in {"pass", "not_required"}
+    if pointer_run_lock_fd is not None:
+        release_temporary_evidence_run_lock(pointer_run_lock_fd)
+        pointer_run_lock_fd = None
+
     blocking_sdlc = any(row.get("decision") == "block" or row.get("blocking_findings", 0) > 0 for row in lane_results)
     insufficient_sdlc = any(row.get("decision") == "insufficient_evidence" for row in lane_results)
     failed_sdlc = any(row.get("status") != "ok" for row in lane_results)
@@ -8618,18 +10103,29 @@ def main() -> int:
     failed_inline_doc = inline_doc_status == "failed"
     grumpy_decision = ""
     grumpy_findings = 0
-    if grumpy_proc.returncode == 0 and not grumpy_parse_error:
+    if grumpy_page_aggregate is not None:
+        grumpy_decision = str(grumpy_page_aggregate.get("decision") or "insufficient_evidence")
+        grumpy_findings = int(grumpy_page_aggregate.get("blocking_findings") or 0)
+    elif grumpy_proc.returncode == 0 and not grumpy_parse_error:
         grumpy_decision, grumpy_findings, validation_error = summarize_grumpy_final_result(
             grumpy_result, transport_resolution_verified=grumpy_transport_resolution_verified,
         )
         if validation_error:
             grumpy_parse_error = validation_error
-    grumpy_route_receipts_valid = (
-        len(grumpy_route_receipts) == grumpy_dispatch_count
-        and grumpy_dispatch_count > 0
-        and all(local_route_receipt_valid(item) for item in grumpy_route_receipts)
-        and grumpy_result_matches_final_route(grumpy_result, grumpy_route_receipts[-1])
-    )
+    if grumpy_page_aggregate is not None:
+        grumpy_route_receipts_valid = bool(
+            grumpy_page_aggregate.get("coverage_complete") is True
+            and grumpy_dispatch_count == len(source_pages)
+            and len(grumpy_route_receipts) == grumpy_dispatch_count
+            and all(local_route_receipt_valid(item) for item in grumpy_route_receipts)
+        )
+    else:
+        grumpy_route_receipts_valid = (
+            len(grumpy_route_receipts) == grumpy_dispatch_count
+            and grumpy_dispatch_count > 0
+            and all(local_route_receipt_valid(item) for item in grumpy_route_receipts)
+            and grumpy_result_matches_final_route(grumpy_result, grumpy_route_receipts[-1])
+        )
 
     final_decision, reasons = final_review_decision(
         blocking_sdlc=blocking_sdlc,
@@ -8641,6 +10137,7 @@ def main() -> int:
         grumpy_decision=grumpy_decision,
         grumpy_blocking_findings=grumpy_findings,
         failed_inline_doc=failed_inline_doc,
+        failed_cleanup=failed_cleanup,
     )
 
     consolidated = {
@@ -8695,9 +10192,24 @@ def main() -> int:
             "parse_error": grumpy_parse_error,
             "route_receipts": grumpy_route_receipts,
             "route_receipts_valid": grumpy_route_receipts_valid,
+            "source_page_coverage": (
+                {
+                    "expected_page_count": len(source_pages),
+                    "reviewed_page_count": len(grumpy_page_aggregate.get("page_results", [])),
+                    "complete": grumpy_page_aggregate.get("coverage_complete") is True,
+                    "problems": grumpy_page_aggregate.get("problems", []),
+                }
+                if grumpy_page_aggregate is not None else None
+            ),
             "retry_note": "; ".join(
                 item for item in (grumpy_retry_note, grumpy_transport_repair_note) if item
             ),
+        },
+        "temporary_evidence_cleanup": cleanup_receipt,
+        "temporary_evidence_run_lock": {
+            "status": "acquired_and_held_through_cleanup" if pointer_lifetime_required else "not_required",
+            "path": pointer_run_lock_path,
+            "released_before_final_result_write": True,
         },
         "inline_documentation_pass": {
             "status": inline_doc_status,

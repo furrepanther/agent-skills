@@ -38,7 +38,7 @@ class AgentMailAuthTests(unittest.TestCase):
             identity_path.write_text(
                 "\n".join(
                     (
-                        'export AGENT_MAIL_PROJECT="/tmp/project"',
+                        'export AGENT_MAIL_PROJECT="/home/antigravity"',
                         'export AGENT_MAIL_AGENT="BlueLake"',
                         'export AGENT_MAIL_REGISTRATION_TOKEN="secret-token"',
                         'export AGENT_MAIL_URL="http://127.0.0.1:8766/api/"',
@@ -61,7 +61,65 @@ class AgentMailAuthTests(unittest.TestCase):
 
     def test_agents_uses_the_active_project_slug(self) -> None:
         self.assertEqual(MODULE._parse_args(["agents"]).operation, "agents")
-        self.assertEqual(MODULE._project_slug("/home/Antigravity"), "home-antigravity")
+        self.assertEqual(MODULE._project_slug("/home/antigravity"), "home-antigravity")
+
+    def test_datacube_project_key_is_canonical_lowercase_and_not_overridable(self) -> None:
+        with mock.patch.dict(
+            MODULE.os.environ,
+            {"ANTIGRAVITY_AGENT_MAIL_PROJECT_KEY": "/home/Antigravity"},
+            clear=False,
+        ):
+            self.assertEqual(
+                MODULE._canonical_active_project_key("datacube"),
+                "/home/antigravity",
+            )
+
+    def test_datacube_uses_only_the_canonical_codex_identity_file(self) -> None:
+        canonical = MODULE._DEFAULT_DATACUBE_IDENTITY
+        with mock.patch.object(MODULE.socket, "gethostname", return_value="datacube"):
+            with mock.patch.dict(MODULE.os.environ, {}, clear=True):
+                self.assertEqual(MODULE._identity_path(), canonical)
+            with mock.patch.dict(
+                MODULE.os.environ,
+                {"ANTIGRAVITY_AGENT_MAIL_IDENTITY_ENV": str(canonical)},
+                clear=True,
+            ):
+                self.assertEqual(MODULE._identity_path(), canonical)
+
+    def test_datacube_rejects_generic_identity_file_override(self) -> None:
+        with mock.patch.object(MODULE.socket, "gethostname", return_value="datacube"):
+            with mock.patch.dict(
+                MODULE.os.environ,
+                {
+                    "ANTIGRAVITY_AGENT_MAIL_IDENTITY_ENV": (
+                        "/mnt/f/Production/antigravity/runtime/mcp_agent_mail.identity.env"
+                    )
+                },
+                clear=True,
+            ):
+                with self.assertRaisesRegex(MODULE.AgentMailAuthError, "canonical Codex identity"):
+                    MODULE._identity_path()
+
+    def test_datacube_rejects_case_variant_project_identity(self) -> None:
+        identity = {"AGENT_MAIL_PROJECT": "/home/Antigravity"}
+        with self.assertRaisesRegex(MODULE.AgentMailAuthError, "project mismatch"):
+            MODULE._validate_active_project(identity, host_name="datacube")
+
+    def test_project_mismatch_fails_before_any_inbox_request(self) -> None:
+        identity = {
+            "AGENT_MAIL_PROJECT": "/home/Antigravity",
+            "AGENT_MAIL_AGENT": "PurpleCanyon",
+            "AGENT_MAIL_URL": "http://127.0.0.1:8766/api/",
+            "_token": "secret-token",
+        }
+        with mock.patch.object(MODULE, "_identity_path", return_value=Path("/tmp/identity.env")):
+            with mock.patch.object(MODULE, "_load_identity", return_value=identity):
+                with mock.patch.object(MODULE.socket, "gethostname", return_value="datacube"):
+                    with mock.patch.object(MODULE, "_call_tool") as call_tool:
+                        with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                            self.assertEqual(MODULE.main(["inbox"]), 2)
+        call_tool.assert_not_called()
+        self.assertIn("project mismatch", stderr.getvalue())
 
     def test_contacts_is_a_read_only_operation(self) -> None:
         self.assertEqual(MODULE._parse_args(["contacts"]).operation, "contacts")
@@ -242,7 +300,7 @@ class AgentMailAuthTests(unittest.TestCase):
             body_path = Path(directory) / "request.md"
             body_path.write_text("Please inspect the router.\n", encoding="utf-8")
             load_identity.return_value = {
-                "AGENT_MAIL_PROJECT": "/tmp/project",
+                "AGENT_MAIL_PROJECT": "/home/antigravity",
                 "AGENT_MAIL_AGENT": "Datacube",
                 "AGENT_MAIL_URL": "http://127.0.0.1:8766/api/",
                 "_token": "secret-token",
@@ -291,7 +349,7 @@ class AgentMailAuthTests(unittest.TestCase):
             body_path = Path(directory) / "reply.md"
             body_path.write_text("Please return the review result.\n", encoding="utf-8")
             load_identity.return_value = {
-                "AGENT_MAIL_PROJECT": "/tmp/project",
+                "AGENT_MAIL_PROJECT": "/home/antigravity",
                 "AGENT_MAIL_AGENT": "Datacube",
                 "AGENT_MAIL_URL": "http://127.0.0.1:8766/api/",
                 "_token": "secret-token",
@@ -332,7 +390,7 @@ class AgentMailAuthTests(unittest.TestCase):
             reason_path = Path(directory) / "contact.md"
             reason_path.write_text("Coordinate a local-only router diagnosis.\n", encoding="utf-8")
             load_identity.return_value = {
-                "AGENT_MAIL_PROJECT": "/tmp/project",
+                "AGENT_MAIL_PROJECT": "/home/antigravity",
                 "AGENT_MAIL_AGENT": "Datacube",
                 "AGENT_MAIL_URL": "http://127.0.0.1:8766/api/",
                 "_token": "secret-token",
@@ -369,7 +427,7 @@ class AgentMailAuthTests(unittest.TestCase):
         call_tool: mock.Mock,
     ) -> None:
         load_identity.return_value = {
-            "AGENT_MAIL_PROJECT": "/tmp/project",
+            "AGENT_MAIL_PROJECT": "/home/antigravity",
             "AGENT_MAIL_AGENT": "Datacube",
             "AGENT_MAIL_URL": "http://127.0.0.1:8766/api/",
             "_token": "secret-token",
@@ -393,7 +451,7 @@ class AgentMailAuthTests(unittest.TestCase):
 
         tool_name, arguments = call_tool.call_args.args[1:]
         self.assertEqual(tool_name, "respond_contact")
-        self.assertEqual(arguments["project_key"], "/tmp/project")
+        self.assertEqual(arguments["project_key"], "/home/antigravity")
         self.assertEqual(arguments["to_agent"], "Datacube")
         self.assertEqual(arguments["from_agent"], "TealEagle")
         self.assertTrue(arguments["accept"])
@@ -410,7 +468,7 @@ class AgentMailAuthTests(unittest.TestCase):
         call_tool: mock.Mock,
     ) -> None:
         load_identity.return_value = {
-            "AGENT_MAIL_PROJECT": "/tmp/project",
+            "AGENT_MAIL_PROJECT": "/home/antigravity",
             "AGENT_MAIL_AGENT": "Datacube",
             "AGENT_MAIL_URL": "http://127.0.0.1:8766/api/",
             "_token": "secret-token",
@@ -440,7 +498,7 @@ class AgentMailAuthTests(unittest.TestCase):
         call_tool: mock.Mock,
     ) -> None:
         load_identity.return_value = {
-            "AGENT_MAIL_PROJECT": "/tmp/project",
+            "AGENT_MAIL_PROJECT": "/home/antigravity",
             "AGENT_MAIL_AGENT": "Datacube",
             "AGENT_MAIL_URL": "http://127.0.0.1:8766/api/",
             "_token": "secret-token",

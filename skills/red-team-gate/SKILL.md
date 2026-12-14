@@ -119,14 +119,20 @@ old receipt is not a substitute for proving which lanes ran:
    as pending, never as completed.
 2. **Solid Snake:** run a distinct hidden-path review for reliability,
    transport, authentication, retries, recovery, concurrency, or other
-   material runtime changes. Use the canonical Solid Snake review contract and
-   the same source-complete packet. Preserve a parseable reviewer result and
-   its local-route receipt. A saved historical result, a local self-review, or
-   an unreturned delegated request does not count as this lane.
-3. **Grumpy final:** after all SDLC and Solid Snake findings are dispositioned,
-   run the deterministic Grumpy prefilter and the local-router Grumpy review as
-   the final hostile lane. Grumpy must receive the complete findings and route
-   receipts from the preceding lanes.
+   material runtime changes. Use the canonical Solid Snake review contract,
+   the same verified source packet identity, and the exact changed-function or
+   call-order excerpts plus a directly relevant test, full-source paths, and
+   hashes. Keep each request at or below Solid Snake's 12 KiB limit. Record its
+   explicitly scoped excerpt coverage separately; do not claim that Solid
+   Snake reviewed every full-source page. Preserve a parseable reviewer result
+   and its local-route receipt. A saved historical result, a local self-review,
+   or an unreturned delegated request does not count as this lane.
+ 3. **Grumpy final:** after all SDLC and Solid Snake findings are dispositioned,
+    run the deterministic Grumpy prefilter and the local-router Grumpy review as
+    the final hostile lane. Grumpy receives all findings, the route receipts
+    relevant to each exact source page, and parent-verified global page and
+    receipt-manifest evidence. The parent must validate the complete receipt set
+    before dispatch; page scoping is not permission to omit validation.
 4. **Inline documentation:** run the configured documentation pass whenever
    the packet contains code-like files; record its result separately from the
    adversarial review lanes.
@@ -216,9 +222,16 @@ the owning policy and in dated observations only.
   --output <packet>` and run `scripts/test_review_packet_builder.py` first.
   Pass only the builder's output to the wrapper; never hand-author the final
   attested packet.
+   Run regression files with their declared test runner. Pytest-style
+   `test_*.py` modules must be collected with `python -m pytest`; running such a
+   file directly and seeing exit code 0 does not mean its test functions ran.
   When `FULL_ARTIFACTS` are supplied without inline `SOURCE_ARTIFACTS`, the
   fallback marks `PROVENANCE.pointer_required=true`; an explicit
-  `require_temporary_evidence_pointer=true` also forces pointer storage. A
+   `require_temporary_evidence_pointer=true` also forces pointer storage. Its
+   aggregate storage ceiling is bounded to 128 runtime chunks of 48,000
+   canonical-JSON bytes each. The wrapper must independently enforce its exact
+   UTF-8 chunk limits before writes, then verify pointer readback and deliver
+   source pages to each lane. A
   verified pointer proves archival storage and retention only; it does not
   hydrate bytes into a model request. Supply complete changed hunks in
   `DIFF_OR_FILES`, or complete inline source in `SOURCE_ARTIFACTS` when it fits.
@@ -409,15 +422,19 @@ peer review lane only when cross-system impact requires it.
    evidence and a proof test; `reject` requires the incompatibility or losing
    tradeoff; `unknown` is a blocking discovery item and must not be treated as
    compatible.
-5. Build one compact, complete evidence packet under the lane ceiling. The
+5. Build one compact, complete evidence packet under the lane ceiling for
+   full-source lanes. Solid Snake is the scoped exception defined above: its
+   exact excerpt bytes and hashes are reviewed separately under 12 KiB, while
+   the other full-source lanes and Grumpy retain complete source delivery. The
    approved temporary Memory-Fabric pointer is archival and recovery support;
    it does not hydrate bytes into a model request or let a reviewer dereference
-   them. The one compact index must therefore carry all decision-relevant
-   evidence inline, with full body lengths and digests verifiable. Never split a
-   structured file entry into fragments or replace source bytes with a pointer,
-   path, or digest. If complete reviewer-visible content cannot fit the
-   validated ceiling, return `insufficient_evidence` and block promotion.
-    Source pages must also pass the exact serialized checker request-size
+   them. Full-source lanes must carry all assigned source bytes inline or in
+   verified pages, with complete body lengths and digests verifiable. Never
+   replace a full-source lane's assigned bytes with a pointer, path, or digest.
+   Solid Snake must carry the named excerpt bytes inline and bind each one to
+   its full-file and excerpt digest. If a full-source lane's complete assigned
+   content cannot fit its validated ceiling, return `insufficient_evidence`
+   and block promotion. Full-source pages must pass the exact serialized checker request-size
     preflight under the shared local-router envelope. A
     `request_envelope_too_large` result means source delivery is incomplete;
     split the page, revalidate complete byte coverage, and rerun before counting
@@ -435,16 +452,24 @@ peer review lane only when cross-system impact requires it.
    packet; it is not a reviewer-lane budget. The historical 3,500-character
    value, intermediate 4,000-character candidate, and prior 7,000-character
    ceiling remain rollback baselines, not active limits.
-    Treat 12,000 tokens as the requested ceiling only when the active local
-    router advertises a compatible completion profile. The current canonical
-    Primus router advertises at most 8,192 completion tokens, so the shared
-    runtime config uses 8,192 for enabled lanes, retries, and Grumpy. The parent
-    must verify the live local router's model, cloud-fallback-off state, profile
-    capacity, prompt allowance, and per-slot context before writing a temporary
-    evidence pointer. Never send an unsupported larger request and rely on
-    silent router clamping. CLI token values are ceilings: the runner clamps
-    each child to its configured lane `max_tokens`; verify actual child
-    arguments and route receipts. Pending lanes are not invoked.
+     Set `max_tokens` from the live local router profile and the exact prompt
+     budget. The current canonical router's default `balanced_4k` profile allows
+     4,096 completion tokens; `expanded_8k` allows more completion tokens while
+     reducing prompt capacity and is not assumed suitable for source-page
+     reviews. The shared runtime currently sets enabled lanes, retries, and
+     Grumpy to 4,096. Before writing a temporary evidence pointer, verify the
+     live physical worker, local-only route, selected profile, prompt allowance,
+     and per-slot context. Never rely on silent router clamping. CLI token values
+     are ceilings: the runner clamps each child to its configured lane
+     `max_tokens`; verify actual child arguments and route receipts. Pending
+     lanes are not invoked.
+     Grumpy source-page requests carry only receipts for the page under review.
+     Before dispatch, the parent validates the complete route-receipt set and
+     every full-source lane's page coverage, then binds a global count and
+     canonical manifest digest into each page packet. The packet carries the
+     complete review findings and coverage ledger. Do not repeat all pages'
+     route receipts in every prompt or treat the digest as a substitute for the
+     parent-side validation.
    The compact evidence-index packet itself must include a full 64-character
    `entry_sha256_full` and `entry_sha256_full_len=64` for every listed entry,
    plus full 64-character artifact digests in the compact evidence text when applicable, using an unambiguous
@@ -466,10 +491,14 @@ peer review lane only when cross-system impact requires it.
    ceiling, return `insufficient_evidence` and block promotion. Never accept a
    no-block result that marks required evidence inaccessible or a requirement
    missing evidence.
-   Preserve each local-router route receipt with its lane and chunk identity in
-   Grumpy's `SDLC_REVIEW_EVIDENCE` through every compaction stage. Missing or
-   invalid receipts fail closed; if the complete receipt ledger cannot fit the
-   lane budget, report insufficient evidence instead of dropping it.
+    Preserve each local-router route receipt with its lane and page identity in
+    the parent ledger through every compaction stage. Before Grumpy dispatch, the
+    parent validates the entire ledger and page coverage. Each Grumpy page
+    packet carries only the receipts for that exact page, the full findings and
+    coverage evidence, and a parent-verified global receipt count and canonical
+    manifest digest. Aggregate all page reviews and receipts before making a
+    gate decision. Missing or invalid receipts fail closed; never treat the
+    digest as a replacement for parent-side receipt validation.
    Each compact diff row carries full entry and evidence-body digests plus the
    evidence character count. The wrapper may preserve the full diff at its
    56,000-character tier, but it never treats an excerpt as a complete review.

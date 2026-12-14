@@ -12,7 +12,8 @@ sys.dont_write_bytecode = True
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = SKILL_ROOT / "runtime" / "primus-local-v1"
 DEFAULT_CONFIG = RUNTIME / "config" / "reviewers.template.json"
-TOKEN_LIMIT = 8192
+TOKEN_LIMIT = 4096
+CHECKER_HARD_LIMIT = 8192
 
 
 def main() -> int:
@@ -20,8 +21,8 @@ def main() -> int:
     config = json.loads(config_path.read_text())
     active = [row for row in config.get("lanes", []) if row.get("status") == "enabled"]
     assert active, f"no enabled reviewer lanes in {config_path}"
-    lowered = {row.get("id"): row.get("max_tokens") for row in active if row.get("max_tokens") != TOKEN_LIMIT}
-    assert not lowered, f"enabled lanes do not use the supported 8,192-token budget: {lowered}"
+    drifted = {row.get("id"): row.get("max_tokens") for row in active if row.get("max_tokens") != TOKEN_LIMIT}
+    assert not drifted, f"enabled lanes do not match the current 4,096-token router profile: {drifted}"
 
     bin_dir = RUNTIME / "bin"
     sys.path.insert(0, str(bin_dir))
@@ -52,15 +53,16 @@ def main() -> int:
     assert checker_spec is not None
     checker = importlib.util.module_from_spec(checker_spec)
     checker_loader.exec_module(checker)
-    assert checker.HARD_MAX_TOKENS == TOKEN_LIMIT, (
-        f"reviewer config ceiling {TOKEN_LIMIT} disagrees with checker hard cap {checker.HARD_MAX_TOKENS}"
+    assert checker.HARD_MAX_TOKENS == CHECKER_HARD_LIMIT
+    assert checker.HARD_MAX_TOKENS >= TOKEN_LIMIT, (
+        f"checker hard cap {checker.HARD_MAX_TOKENS} is below the configured lane ceiling {TOKEN_LIMIT}"
     )
 
     for lane in active:
         # Force the direct launcher path: inspect exact argv without writing
         # prompts, contacting inference, or launching a model.
         test_lane = {**lane, "launcher": "/bin/true"}
-        for requested, expected in ((TOKEN_LIMIT, TOKEN_LIMIT), (4096, 4096)):
+        for requested, expected in ((CHECKER_HARD_LIMIT, TOKEN_LIMIT), (TOKEN_LIMIT, TOKEN_LIMIT)):
             argv = module.lane_command(
                 Path("/bin/true"), Path("/dev/null"), test_lane,
                 Path("/tmp/input.json"), Path("/tmp/output.json"), Path("/tmp/raw.json"),
@@ -69,7 +71,10 @@ def main() -> int:
             actual = int(argv[argv.index("--max-tokens") + 1])
             assert actual == expected, f"{lane.get('id')} emitted max-tokens={actual}, expected {expected}"
 
-    print(f"lane-token-budget: PASS ({len(active)} enabled lanes; child argv honors the 8192 ceiling)")
+    print(
+        f"lane-token-budget: PASS ({len(active)} enabled lanes at {TOKEN_LIMIT}; "
+        f"checker hard cap {CHECKER_HARD_LIMIT}; child argv clamps correctly)"
+    )
     return 0
 
 

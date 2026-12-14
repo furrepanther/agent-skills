@@ -22,7 +22,13 @@ from typing import Any
 
 BUILDER_VERSION = "red-team-gate-packet-builder-v4"
 DEFAULT_WIRE_LIMIT = 16384
-DEFAULT_STORAGE_LIMIT = 120000
+# Keep the draft builder's maximum aligned with the runtime's bounded
+# temporary-evidence chunk transport: at most 128 chunks of 48,000 ASCII
+# canonical-JSON bytes. The runtime still performs its own exact UTF-8 and
+# chunk-count preflight before any Memory Fabric lookup or write.
+TEMP_EVIDENCE_CHUNK_PAYLOAD_MAX_BYTES = 48_000
+MAX_TEMP_EVIDENCE_CHUNKS = 128
+DEFAULT_STORAGE_LIMIT = TEMP_EVIDENCE_CHUNK_PAYLOAD_MAX_BYTES * MAX_TEMP_EVIDENCE_CHUNKS
 REQUIRED_FIELDS = (
     "TASK",
     "ACCEPTANCE_CRITERIA",
@@ -33,7 +39,8 @@ REQUIRED_FIELDS = (
     "OUT_OF_SCOPE",
     "PROVENANCE",
 )
-OPTIONAL_FIELDS = {"FULL_ARTIFACTS", "SOURCE_ARTIFACTS", "findings"}
+OPTIONAL_FIELDS = {"FULL_ARTIFACTS", "SOURCE_ARTIFACTS", "SOLID_SNAKE_FOCUS", "findings"}
+SOLID_SNAKE_FOCUS_SCHEMA = "red-team-gate-solid-snake-focus-v1"
 BUILDER_FIELDS = {
     "provenance_verified",
     "complete_packet",
@@ -406,6 +413,73 @@ def validate_artifacts(
     return source_delivery, normalized
 
 
+def validate_solid_snake_focus(draft: dict[str, Any], criteria: list[str]) -> None:
+    """Require every bounded Solid Snake excerpt to be an exact range in attested source."""
+    focus = draft.get("SOLID_SNAKE_FOCUS")
+    if focus is None:
+        return
+    if (
+        not isinstance(focus, dict)
+        or set(focus) != {"schema", "scopes"}
+        or focus.get("schema") != SOLID_SNAKE_FOCUS_SCHEMA
+        or not isinstance(focus.get("scopes"), list)
+        or not focus["scopes"]
+    ):
+        raise PacketError("SOLID_SNAKE_FOCUS must use the canonical schema and non-empty scopes")
+    source = draft.get("FULL_ARTIFACTS") or draft.get("SOURCE_ARTIFACTS")
+    if not isinstance(source, list) or not source:
+        raise PacketError("SOLID_SNAKE_FOCUS requires complete source artifacts")
+    source_by_path = {
+        str(item.get("path") or "").strip(): item
+        for item in source if isinstance(item, dict)
+    }
+    if len(source_by_path) != len(source) or "" in source_by_path:
+        raise PacketError("SOLID_SNAKE_FOCUS source paths must be unique and non-empty")
+    scope_ids: set[str] = set()
+    for scope_index, scope in enumerate(focus["scopes"]):
+        if (
+            not isinstance(scope, dict)
+            or set(scope) != {"scope_id", "intent", "criterion_ids", "excerpts"}
+        ):
+            raise PacketError(f"SOLID_SNAKE_FOCUS.scopes[{scope_index}] has invalid fields")
+        scope_id = scope.get("scope_id")
+        intent = scope.get("intent")
+        criterion_ids_for_scope = scope.get("criterion_ids")
+        excerpts = scope.get("excerpts")
+        if (
+            not isinstance(scope_id, str) or not scope_id.strip() or scope_id in scope_ids
+            or not isinstance(intent, str) or not intent.strip()
+            or not isinstance(criterion_ids_for_scope, list) or not criterion_ids_for_scope
+            or any(not isinstance(value, str) or value not in criteria for value in criterion_ids_for_scope)
+            or len(set(criterion_ids_for_scope)) != len(criterion_ids_for_scope)
+            or not isinstance(excerpts, list) or not excerpts
+        ):
+            raise PacketError(f"SOLID_SNAKE_FOCUS.scopes[{scope_index}] has invalid identity, criteria, or excerpts")
+        scope_ids.add(scope_id)
+        seen_ranges: set[tuple[str, int, int]] = set()
+        for excerpt_index, excerpt in enumerate(excerpts):
+            if not isinstance(excerpt, dict) or set(excerpt) != {"path", "start_line", "end_line"}:
+                raise PacketError(f"SOLID_SNAKE_FOCUS scope {scope_id} excerpt {excerpt_index} has invalid fields")
+            path = excerpt.get("path")
+            start_line, end_line = excerpt.get("start_line"), excerpt.get("end_line")
+            artifact = source_by_path.get(path) if isinstance(path, str) else None
+            if (
+                artifact is None or type(start_line) is not int or type(end_line) is not int
+                or start_line < 1 or end_line < start_line
+            ):
+                raise PacketError(f"SOLID_SNAKE_FOCUS scope {scope_id} has an invalid range for {path!r}")
+            key = (path, start_line, end_line)
+            if key in seen_ranges:
+                raise PacketError(f"SOLID_SNAKE_FOCUS scope {scope_id} repeats a source range")
+            seen_ranges.add(key)
+            content = artifact.get("content")
+            digest = str(artifact.get("file_sha256_full") or "").strip().lower()
+            if not isinstance(content, str) or hashlib.sha256(content.encode("utf-8")).hexdigest() != digest:
+                raise PacketError(f"SOLID_SNAKE_FOCUS scope {scope_id} source bytes fail full-file hash for {path}")
+            if end_line > len(content.splitlines(keepends=True)):
+                raise PacketError(f"SOLID_SNAKE_FOCUS scope {scope_id} range exceeds source file {path}")
+
+
 def validate_cleanup_proof(provenance: dict[str, Any]) -> bool:
     """Validate an optional draft-only proof for bounded temporary cleanup.
 
@@ -633,6 +707,7 @@ def validate_draft(
     if missing_coverage:
         raise PacketError(f"criteria lack evidence: {', '.join(missing_coverage)}")
     source_delivery, normalized_sources = validate_artifacts(draft, provenance, paths)
+    validate_solid_snake_focus(draft, criteria)
     return criteria, paths, source_delivery, normalized_sources
 
 
@@ -687,11 +762,16 @@ def build_packet(
     packet["PROVENANCE"]["packet_sha256"] = sha256_json(packet_digest_input)
     wire_digest_input = copy.deepcopy(packet)
     packet["PROVENANCE"]["wire_sha256"] = sha256_json(wire_digest_input)
-    wire_chars = len(canonical_bytes(packet))
+    wire_bytes = canonical_bytes(packet)
+    wire_chars = len(wire_bytes)
     if wire_chars > storage_limit:
-        raise PacketError(f"serialized storage packet is {wire_chars} chars; limit is {storage_limit}")
+        raise PacketError(
+            f"serialized storage packet is {wire_chars} canonical-JSON bytes; limit is {storage_limit}"
+        )
     if wire_chars > wire_limit and not pointer_required:
-        raise PacketError(f"serialized wire packet is {wire_chars} chars; limit is {wire_limit}")
+        raise PacketError(
+            f"serialized wire packet is {wire_chars} canonical-JSON bytes; limit is {wire_limit}"
+        )
     return packet
 
 

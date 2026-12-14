@@ -11,7 +11,14 @@ from pathlib import Path
 
 
 sys.path.insert(0, str(Path(__file__).parent))
-from review_packet_builder import PacketError, build_packet, sample_draft, sha256_json  # noqa: E402
+from review_packet_builder import (  # noqa: E402
+    DEFAULT_STORAGE_LIMIT,
+    PacketError,
+    build_packet,
+    canonical_bytes,
+    sample_draft,
+    sha256_json,
+)
 
 
 class PacketBuilderTests(unittest.TestCase):
@@ -36,6 +43,36 @@ class PacketBuilderTests(unittest.TestCase):
             "pending_storage_decision",
         )
         self.assertFalse(provenance["cleanup_verified"])
+
+    def test_solid_snake_focus_ranges_are_preserved_and_verified_against_full_source(self) -> None:
+        draft = sample_draft()
+        path = "runtime.py"
+        content = "def authenticate():\n    return 'PurpleCanyon'\n\ndef recover():\n    return True\n"
+        draft["DIFF_OR_FILES"] = [{"path": path, "diff": "+" + content}]
+        draft["PROVENANCE"]["artifact_refs"] = [path]
+        draft["FULL_ARTIFACTS"] = [{
+            "path": path,
+            "content": content,
+            "file_sha256_full": hashlib.sha256(content.encode()).hexdigest(),
+            "size_bytes": len(content.encode()),
+        }]
+        draft["SOLID_SNAKE_FOCUS"] = {
+            "schema": "red-team-gate-solid-snake-focus-v1",
+            "scopes": [{
+                "scope_id": "auth-recovery",
+                "intent": "Check authentication and recovery call order.",
+                "criterion_ids": ["AC-001"],
+                "excerpts": [{"path": path, "start_line": 1, "end_line": 5}],
+            }],
+        }
+        packet = build_packet(draft)
+        self.assertEqual(packet["SOLID_SNAKE_FOCUS"], draft["SOLID_SNAKE_FOCUS"])
+        self.assertRegex(packet["PROVENANCE"]["source_packet_sha256"], r"^[0-9a-f]{64}$")
+
+        invalid = copy.deepcopy(draft)
+        invalid["SOLID_SNAKE_FOCUS"]["scopes"][0]["excerpts"][0]["end_line"] = 99
+        with self.assertRaisesRegex(PacketError, "range exceeds source file"):
+            build_packet(invalid)
 
     def test_no_claim_does_not_exempt_required_pointer_cleanup(self) -> None:
         draft = sample_draft()
@@ -435,6 +472,41 @@ class PacketBuilderTests(unittest.TestCase):
         packet = build_packet(draft, wire_limit=1000, storage_limit=12000)
         self.assertTrue(packet["PROVENANCE"]["pointer_required"])
         self.assertEqual(packet["PROVENANCE"]["wire_size_status"], "pointer_required")
+
+    def test_large_complete_source_uses_bounded_chunk_transport_capacity(self) -> None:
+        draft = sample_draft()
+        content = "source-line\n" * 12_000
+        draft["DIFF_OR_FILES"] = ["skill.md"]
+        draft["FULL_ARTIFACTS"] = [{
+            "path": "skill.md",
+            "content": content,
+            "file_sha256_full": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            "size_bytes": len(content.encode("utf-8")),
+        }]
+        draft["PROVENANCE"]["artifact_refs"] = ["skill.md"]
+
+        packet = build_packet(draft)
+        serialized_size = len(canonical_bytes(packet))
+
+        self.assertGreater(serialized_size, 120_000)
+        self.assertLessEqual(serialized_size, DEFAULT_STORAGE_LIMIT)
+        self.assertTrue(packet["PROVENANCE"]["pointer_required"])
+        self.assertEqual(packet["FULL_ARTIFACTS"][0]["content"], content)
+
+    def test_pointer_backed_packet_fails_before_exceeding_explicit_storage_cap(self) -> None:
+        draft = sample_draft()
+        content = "x" * 20_000
+        draft["DIFF_OR_FILES"] = ["skill.md"]
+        draft["FULL_ARTIFACTS"] = [{
+            "path": "skill.md",
+            "content": content,
+            "file_sha256_full": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            "size_bytes": len(content.encode("utf-8")),
+        }]
+        draft["PROVENANCE"]["artifact_refs"] = ["skill.md"]
+
+        with self.assertRaisesRegex(PacketError, "serialized storage packet"):
+            build_packet(draft, wire_limit=1000, storage_limit=12_000)
 
     def test_source_artifacts_emit_verified_inline_delivery(self) -> None:
         draft = sample_draft()

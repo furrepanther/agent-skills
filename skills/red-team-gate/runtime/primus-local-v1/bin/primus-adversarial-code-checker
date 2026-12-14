@@ -1326,39 +1326,36 @@ def http_json_with_headers(
 
 
 def http_json(url: str, payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str], bytes, bytes]:
-    """Require the Primus router's exact, request-bound source contract."""
+    """Require the router's local, full-input attestation on the review response."""
     parsed = urllib.parse.urlsplit(url)
     if (parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or parsed.port != 11888
             or parsed.username or parsed.password or parsed.path != "/v1/chat/completions"
             or parsed.query or parsed.fragment):
         raise ValueError("local review requires the canonical router chat endpoint")
+    if payload.get("model") != CANONICAL_LOCAL_MODEL:
+        raise ValueError("local review requires the canonical router model alias")
     limits = [payload[key] for key in ("max_tokens", "max_completion_tokens", "max_output_tokens")
               if payload.get(key) is not None]
     if len(limits) != 1 or type(limits[0]) is not int or limits[0] <= 0:
         raise ValueError("local review requires one positive integer output budget")
     headers = {"X-Inference-Route": "local", "X-Inference-Require-Full-Prompt": "true"}
-    counted, count_headers, _count_request, _count_response = http_json_with_headers(
-        url + "/count_tokens", payload, headers
-    )
-    binding = counted.get("binding_token")
-    if (count_headers.get("x-inference-route") != "worker"
-            or str(count_headers.get("x-inference-cloud-required") or "").lower() == "true"
-            or str(count_headers.get("x-inference-direct-backend") or "").lower() == "true"
-            or not local_router_adapter_identity_is_valid(
-                count_headers.get("x-inference-adapter-id"), count_headers.get("x-inference-adapter-version")
-            )
-            or counted.get("count_scope") != "next_worker_dispatch"
-            or not isinstance(binding, str) or len(binding) > 4096
-            or re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", binding) is None
-            or type(counted.get("prompt_tokens")) is not int or counted["prompt_tokens"] <= 0
-            or type(counted.get("max_completion_tokens")) is not int):
-        raise ValueError("local review exact token count is missing or unverified")
-    if counted["max_completion_tokens"] != limits[0]:
-        raise ValueError(
-            f"insufficient review completion budget: requested {limits[0]}, "
-            f"available {counted['max_completion_tokens']}"
+    response, response_headers, request_body, response_body = http_json_with_headers(url, payload, headers)
+    route = str(response_headers.get("x-inference-route") or "").strip().lower()
+    request_id = str(response_headers.get("x-request-id") or "").strip()
+    if (
+        route not in {"worker", "local"}
+        or str(response_headers.get("x-inference-cloud-required") or "").strip().lower() == "true"
+        or str(response_headers.get("x-inference-direct-backend") or "").strip().lower() == "true"
+        or not local_router_adapter_identity_is_valid(
+            response_headers.get("x-inference-adapter-id"),
+            response_headers.get("x-inference-adapter-version"),
         )
-    return http_json_with_headers(url, payload, {**headers, "X-Inference-Count-Binding": binding})
+        or response_headers.get("x-inference-router-input-integrity") != "unchunked-v1"
+        or not request_id
+        or request_id.lower() == "unknown"
+    ):
+        raise ValueError("local review response lacks verified local, full-input router attestation")
+    return response, response_headers, request_body, response_body
 
 
 def decode_body(body: bytes) -> str:

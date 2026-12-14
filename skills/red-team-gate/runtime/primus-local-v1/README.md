@@ -13,18 +13,22 @@ and it does not promote or modify that unfinished research project.
 - Complete source bytes, UTF-8 validity, full digests, duplicate paths, size
   boundaries, acceptance coverage, and cleanup evidence are fail-closed.
 - The wrapper and checker share source-page and request-envelope limits from
-  `lib/source_page_contract.py`: 24,000 source bytes per page and a 60 KiB
-  serialized local request ceiling. Every page request must fit before dispatch;
-  `request_envelope_too_large` is incomplete review evidence and blocks the gate.
+  `lib/source_page_contract.py`: 18,000 UTF-8 source bytes per page and a
+  60 KiB serialized local request ceiling. Every page request must fit before
+  dispatch; `request_envelope_too_large` is incomplete review evidence and
+  blocks the gate.
 - The selected base prompt and both compact/large-envelope prompt paths are
   checked against the canonical response contract before any lane dispatch.
   Stale config references fail with zero reviewer/router calls.
 - When a complete packet exceeds the lane ceiling, the wrapper rehydrates and
   verifies the ordered UTF-8 `SOURCE_PAGES` sequence from the exact temporary
-  pointer. Every enabled SDLC lane, Solid Snake, and the inline documentation
-  pass receives a separate bounded packet for every page. The runner verifies
-  that pages reconstruct each complete file before dispatch and records each
-  lane's page indexes and digests.
+  pointer. Every full-source SDLC lane and the inline documentation pass
+  receive a separate bounded packet for every page. Solid Snake follows its
+  12 KiB contract with explicitly named, byte-exact source excerpts, their
+  full-file and excerpt hashes, and a reference to the same verified packet.
+  Its receipt records focused-scope coverage; it must never be reported as
+  reviewing every source page. The runner verifies full-source pages reconstruct
+  each complete file before dispatch and records each lane's actual coverage.
 - A reviewer may not call sibling pages missing just because one verified page
   is dispatched per request. The wrapper treats that complaint as a transport
   scope error only when the current page bytes, digest, byte range, complete
@@ -36,10 +40,18 @@ and it does not promote or modify that unfinished research project.
   router evidence, and records request/response hashes plus route metadata.
   Other HTTP errors, unverified routes, and exhausted retries fail closed; no
   cloud fallback is introduced.
-- Grumpy receives the full acceptance criteria, all lane findings, every
-  per-page route receipt, and the source-page coverage ledger. Receipt and
-  finding compaction fails closed when the complete ledger cannot fit; it is
-  never replaced by a success rollup or silently truncated.
+- Grumpy receives the full acceptance criteria and findings, the route receipts
+  for the exact source page under review, Solid Snake's bounded focused-scope
+  receipts, and a parent-verified manifest digest/count for the complete prior
+  receipt set and page plan. The wrapper validates all prior receipts and full
+  coverage before building page-scoped requests. This avoids repeating every
+  lane's receipts in every Grumpy prompt while preserving a verifiable global
+  ledger. Receipt and finding compaction fails closed; no evidence is silently
+  truncated or replaced by a success rollup.
+- Every full-source lane and Grumpy request is preflighted with the exact child
+  request builder against the live router's completion and prompt budget. The
+  current local profile is `balanced_4k` with a 4,096-token completion ceiling;
+  the selected profile and physical worker must be rechecked before each run.
 - Temporary evidence uses the canonical loopback Mem0 API from
   `ANTIGRAVITY_MEMORY_API_URL`/`PRIMUS_MEMORY_API_URL` when supplied, otherwise
   `http://127.0.0.1:8001`; remote URLs and retired `18000`/`18001` defaults are

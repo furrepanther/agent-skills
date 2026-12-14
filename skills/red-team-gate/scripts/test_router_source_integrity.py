@@ -1,4 +1,4 @@
-"""A local review must bind its exact token count and attest full input delivery."""
+"""A local review must attest its route and complete unchunked input on response."""
 
 import importlib.util
 import sys
@@ -23,29 +23,37 @@ gate = gate_fixture.gate
 
 URL = "http://127.0.0.1:11888/v1/chat/completions"
 PAYLOAD = {"model": "local-inference-11888", "messages": [{"role": "user", "content": "source"}], "max_tokens": 4096}
-COUNT = {"binding_token": "abc.def", "count_scope": "next_worker_dispatch", "max_completion_tokens": 4096, "prompt_tokens": 100}
-HEADERS = {"x-inference-route": "worker", "x-inference-adapter-id": "primus-inference-router", "x-inference-adapter-version": "router-contract-v1"}
+HEADERS = {
+    "x-inference-route": "worker",
+    "x-inference-adapter-id": "primus-inference-router",
+    "x-inference-adapter-version": "router-contract-v1",
+    "x-inference-router-input-integrity": "unchunked-v1",
+    "x-request-id": "request-1",
+}
 
 
-def test_generation_uses_a_bound_exact_count_and_full_input_requirement():
-    with patch.object(checker, "http_json_with_headers", side_effect=[
-        (COUNT, HEADERS, b"count", b"count result"), ({"id": "review"}, HEADERS, b"request", b"response")
-    ]) as send:
+def test_generation_uses_canonical_local_route_and_requires_full_input():
+    with patch.object(checker, "http_json_with_headers", return_value=(
+        {"id": "review"}, HEADERS, b"request", b"response"
+    )) as send:
         assert checker.http_json(URL, PAYLOAD)[0] == {"id": "review"}
-    assert send.call_args_list[0].args == (URL + "/count_tokens", PAYLOAD, {
+    assert send.call_args_list[0].args == (URL, PAYLOAD, {
         "X-Inference-Route": "local", "X-Inference-Require-Full-Prompt": "true"})
-    assert send.call_args_list[1].args == (URL, PAYLOAD, {
-        "X-Inference-Route": "local", "X-Inference-Require-Full-Prompt": "true",
-        "X-Inference-Count-Binding": "abc.def"})
 
 
 @pytest.mark.parametrize("change", [
-    {"max_completion_tokens": 4095}, {"binding_token": ""},
-    {"count_scope": "other"}, {"prompt_tokens": 0},
+    {"x-inference-router-input-integrity": "managed-chunks-v1"},
+    {"x-inference-route": "cloud"},
+    {"x-inference-cloud-required": "true"},
+    {"x-inference-direct-backend": "true"},
+    {"x-inference-adapter-id": "untrusted-adapter"},
+    {"x-request-id": "unknown"},
 ])
-def test_invalid_count_never_reaches_generation(change):
-    with patch.object(checker, "http_json_with_headers", return_value=({**COUNT, **change}, HEADERS, b"", b"")) as send:
-        with pytest.raises(ValueError):
+def test_unverified_generation_attestation_is_rejected(change):
+    with patch.object(checker, "http_json_with_headers", return_value=(
+        {"id": "review"}, {**HEADERS, **change}, b"", b""
+    )) as send:
+        with pytest.raises(ValueError, match="router attestation"):
             checker.http_json(URL, PAYLOAD)
     assert send.call_count == 1
 
@@ -57,15 +65,18 @@ def test_invalid_count_never_reaches_generation(change):
     {**HEADERS, "x-inference-cloud-required": "true"},
     {**HEADERS, "x-inference-direct-backend": "true"},
 ])
-def test_unattested_count_never_reaches_generation(headers):
-    with patch.object(checker, "http_json_with_headers", return_value=(COUNT, headers, b"", b"")) as send:
-        with pytest.raises(ValueError, match="missing or unverified"):
+def test_unattested_response_never_becomes_review_evidence(headers):
+    with patch.object(checker, "http_json_with_headers", return_value=(
+        {"id": "review"}, headers, b"", b""
+    )) as send:
+        with pytest.raises(ValueError, match="router attestation"):
             checker.http_json(URL, PAYLOAD)
     assert send.call_count == 1
 
 
 @pytest.mark.parametrize("url,payload", [
     ("http://127.0.0.1:11437/v1/chat/completions", PAYLOAD),
+    (URL, {**PAYLOAD, "model": "other-model"}),
     (URL, {**PAYLOAD, "max_tokens": True}),
     (URL, {**PAYLOAD, "max_completion_tokens": 4096}),
 ])

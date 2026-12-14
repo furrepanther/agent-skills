@@ -1,7 +1,7 @@
 {
   "schema": "primus-local-red-team-gate-runtime-manifest-v1",
   "runtime_id": "primus-local-red-team-gate-v1",
-  "assembled_at_utc": "2026-11-23T12:55:44.473185Z",
+  "assembled_at_utc": "2026-12-14T16:36:02Z",
   "inference_contract": {
     "default": "local",
     "router": "http://127.0.0.1:11888/v1",
@@ -117,33 +117,33 @@
   "bundle_files": [
     {
       "path": "README.md",
-      "bytes": 4786,
-      "sha256": "762fe1a169087d078672a48003cb16cf3a96ebda5d3f7d3032d4a7573a9f4684"
+      "bytes": 5687,
+      "sha256": "75d96b5ea1e4a4093f4e6a98bb8a9e04efc2fd84809f7c92143466c0cc45d6bb"
     },
     {
       "path": "RUN.md",
-      "bytes": 2620,
-      "sha256": "ba17d413d715cfc63c0fc84db7c70c53de72a4ebd2391d6e758b9fbd40f7fb87"
+      "bytes": 3129,
+      "sha256": "493961368ebe52387d04f0fdc84dbb5056c81dd91e0f8b8e78b14e414a03c875"
     },
     {
       "path": "bin/primus-adversarial-code-checker",
-      "bytes": 149187,
-      "sha256": "0d6106d21b667dc8e7da7e5267592a0cf3c6273bb249af012a29ca6b48275f10"
+      "bytes": 166918,
+      "sha256": "37692f40d7f2f70464fd1488e4a61e5b26d715cd9acb2c5478045ae84fcbbfc4"
     },
     {
       "path": "bin/primus-general-code-review",
-      "bytes": 352658,
-      "sha256": "be4132f631e754f1a27b8bc3baa655add00b0a10123d34412217a140b508a53c"
+      "bytes": 490839,
+      "sha256": "86ff0d22dd9a501ef5d1e7ff483c8389106c29b0830f133c04fa1ea1e8e29736"
     },
     {
       "path": "bin/primus-grumpy-fast-checker",
-      "bytes": 20533,
-      "sha256": "9317d444900169db6d822348e227de0b9d05933f5e0e10f9e9ec3ee7927429e9"
+      "bytes": 20483,
+      "sha256": "5d29a460b0a44be74f51dcf15451eede14443dab111d3f3175304943bbc0a750"
     },
     {
       "path": "bin/primus-grumpy-reviewer",
-      "bytes": 3042,
-      "sha256": "fe00a4930d722838232a12d236d9d69868f381fdfd6ca7d471236c8aed1ee8bc"
+      "bytes": 3167,
+      "sha256": "39e6620e6a4cff2d88caa39137652da52f6d154c2354dd4bc34f42b9c8c38952"
     },
     {
       "path": "bin/run-red-team-gate",
@@ -152,13 +152,23 @@
     },
     {
       "path": "config/reviewers.template.json",
-      "bytes": 6476,
-      "sha256": "073c9fdfced8ce54ffbc335e06e321960e61098d9aec0cf35814f6488db93d52"
+      "bytes": 6443,
+      "sha256": "8bf3d71b9fba51798f6f0f98e8d0f60cb19b8d2ceed270e9836ebb16d69d8acb"
     },
     {
       "path": "lib/primus_inference_mode.py",
-      "bytes": 1808,
-      "sha256": "481dcab96585a9622bb2835cff32ed7cae510ad0c9745e1b1f6135dde6245c3d"
+      "bytes": 2036,
+      "sha256": "e8301b35e8b5b737883c6ee228d6b97b6adbccb98b7c184e6c11692a93422697"
+    },
+    {
+      "path": "lib/reviewer_prompt_contract.py",
+      "bytes": 1819,
+      "sha256": "ac44b89b984016da7e22ce4ec85d6d0a8feb8335c333b734b0b9ad8704f88bda"
+    },
+    {
+      "path": "lib/source_page_contract.py",
+      "bytes": 558,
+      "sha256": "eb0ada562fea784074d1c7e0e2ec50a4eb53b1a0ed7a06f274b43a4c0ca89941"
     },
     {
       "path": "profiles/code-quality-reviewer-prompt.md",
@@ -187,8 +197,13 @@
     },
     {
       "path": "prompts/adversarial_code_checker_compact_retry_prompt_v1.md",
-      "bytes": 5065,
-      "sha256": "ffb6c6c50d2332c8fd8098907c5b188444a9afbb29b4fb78c58cdcdd43027c14"
+      "bytes": 5069,
+      "sha256": "448e205f5b1ba2d7a88d03b148a4c6b1be6de18ac2692e8840162da2b075af22"
+    },
+    {
+      "path": "prompts/adversarial_code_checker_large_envelope_prompt_v1.md",
+      "bytes": 3445,
+      "sha256": "a6229310cb8fec17a4c017ae20d737aadeff143ae621f7267e04cd6ea7939391"
     },
     {
       "path": "prompts/adversarial_code_checker_prompt_v2_draft.md",
@@ -197,8 +212,8 @@
     },
     {
       "path": "prompts/grumpy_reviewer_compact_prompt_v1.md",
-      "bytes": 2994,
-      "sha256": "4aa0fd9f0f450a39ff8648b9f1d77122496aed5294b10f16bc4a1fe966cf6a26"
+      "bytes": 2404,
+      "sha256": "3d1a2f237194be538d643d84e5994feec073b181df662f012912b6e3d21147e6"
     },
     {
       "path": "prompts/grumpy_reviewer_gemma4_prompt_v0_1.md",
@@ -212,52 +227,27 @@
     },
     {
       "path": "schemas/adversarial_code_checker_compact_retry_schema_v1.json",
-      "bytes": 6849,
-      "sha256": "146e7598d6a46acf648b3e81dedaaefb1a4d8a16c0b8a8029bc2811071e76cab"
+      "bytes": 6828,
+      "sha256": "85f1015faca68bfa2b6c1744110c25cfb758e219b492c83271d79b983b1886ac"
     },
     {
       "path": "schemas/adversarial_code_checker_result_schema_v1_draft.json",
-      "bytes": 14176,
-      "sha256": "f0bf48ff9269f8f6b82499e9d079309764b3824acf1d6bced772c90096a38d6b"
+      "bytes": 15898,
+      "sha256": "31a70abfb3920a05e2e6d23ffcfbe238f615d929ae9bbe8c43d1b4943ee3f35d"
     },
     {
       "path": "schemas/grumpy_compact_response_schema_v1.json",
-      "bytes": 4627,
-      "sha256": "d35efb5a8c4d9f4711bea95cc8bf9df9753e37318d71f4a9b0e9f8fda9d876ab"
+      "bytes": 5877,
+      "sha256": "58062f50cf5a57a3a2442eecad546c66d9d97cb8fdd9831124c531ffa8eb69d8"
     },
     {
       "path": "schemas/inline_code_documenter_result_schema_v0_1.json",
       "bytes": 1111,
       "sha256": "f225203fc12c8b4a64d856b88e35def7fb1b2b0c3fb99ff6ca777d5320e46840"
-    },
-    {
-      "path": "verification/empty-boat-v18-result.json",
-      "bytes": 8794,
-      "sha256": "e6ee2f130a553b87e8078f7eee139b20987212b292afcc9375b22527ce19dcf0"
-    },
-    {
-      "path": "verification/empty-boat-v21-result.json",
-      "bytes": 8753,
-      "sha256": "c88b25bf5787993b544db220de7d4c9bd73e9f32fbec71030b7a85f56be44794"
-    },
-    {
-      "path": "verification/solid-snake-local-review-v1.json",
-      "bytes": 2135,
-      "sha256": "e9fdea976508d79530ff6e5b2a3ee9c08c9ee4a82cfd58565a34d44714fb1080"
-    },
-    {
-      "path": "lib/reviewer_prompt_contract.py",
-      "bytes": 1097,
-      "sha256": "392d2b7c97b309f2c1d5aa178a40d28a36f4fcc8f66dee06edc70f4565553023"
-    },
-    {
-      "path": "lib/source_page_contract.py",
-      "bytes": 581,
-      "sha256": "61bf522ba7d1f8903a552270ee2fa52c01bd67c762cab95222a5ce57ba4c81b4"
     }
   ],
   "promotion": "shared-runtime-available; production promotion remains owner-authorized",
-  "bundle_hashes_refreshed_at_utc": "2026-12-10T15:33:18Z",
+  "bundle_hashes_refreshed_at_utc": "2026-12-14T21:35:18Z",
   "historical_verification": {
     "gate_result": "verification/empty-boat-v21-result.json",
     "solid_snake_review": "verification/solid-snake-local-review-v1.json",
@@ -272,8 +262,8 @@
   },
   "current_verification": {
     "status": "pending_full_gate",
-    "focused_validation": "Memory Fabric: 1005 passed, 5 skipped, 11 subtests passed on the deployed dependency matrix. Red-Team runtime focused tests and fresh full gate are pending.",
-    "reason": "The current production failure is a stale semantic cache (36,742 rows vs 42,708 current SQLite history rows) after a rebuild stopped with reuse_cache_changed_during_load; the terminal status predates a later mutation epoch. Candidate changes add stable cache-pair retries, generation-aware terminal-error recovery, append-only semantic publication, and threshold-triggered LanceDB optimization. Full current Red-Team Gate plus semantic canary/E2E are required before production promotion.",
-    "red_team_gate_runtime_tests": "13 passed; local router capability preflight and source-profile checks passed; full candidate gate pending."
+    "focused_validation": "Fresh local runs: Red-Team Gate runtime suite 405 passed and 24 subtests passed, including evidence-ledger integrity, fail-closed overflow, provenance preservation, and lane-budget transport. Agent Mail candidate focused suites previously passed: mcp_agent_mail 21; agent-skills identity/auth 24; antigravity-core identity 3. Full current Red-Team Gate remains pending.",
+    "reason": "The prior full review dispatch delivered every source page but compacted each EVIDENCE outcome to 80 characters under a 1600-character cap, so those reviewer results are not valid acceptance evidence. The cap and silent field omission are repaired in this candidate, with a regression test. No production mutation has occurred.",
+    "red_team_gate_runtime_tests": "405 Red-Team Gate regression tests and 24 subtests passed locally. Full source-complete current gate, Grumpy final decision, and pointer cleanup remain pending."
   }
 }

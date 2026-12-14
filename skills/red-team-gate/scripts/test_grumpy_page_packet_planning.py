@@ -1,4 +1,4 @@
-"""Grumpy page planning must preserve every source page and preceding receipt."""
+"""Grumpy page planning scopes receipts per page and preserves parent manifests."""
 
 import copy
 import importlib.util
@@ -57,16 +57,35 @@ def _plan(original, pages, lanes, budget=44000):
         verified_source_packet_sha256="a" * 64)
 
 
-def test_every_verified_page_is_prepared_with_complete_prior_lane_evidence():
+def test_each_verified_page_keeps_scoped_receipts_and_parent_global_attestations():
     original, pages, lanes = _fixture()
     packets, selected = _plan(original, pages, lanes)
     assert len(packets) == len(pages) and selected <= 44000
+    expected_plan = [gate.source_page_receipt(item) for item in pages]
+    lane_manifest = [
+        {
+            "lane_id": lane["lane_id"],
+            "receipt_count": len(lane["route_receipts"]),
+            "receipts_sha256": gate.canonical_json_sha256(lane["route_receipts"]),
+        }
+        for lane in lanes
+    ]
+    expected_global_receipt_count = sum(item["receipt_count"] for item in lane_manifest)
+    expected_global_receipt_digest = gate.canonical_json_sha256(lane_manifest)
     for packet, page in zip(packets, pages):
         assert packet["SOURCE_PAGES"] == [page]
-        assert gate._restore_grumpy_page_plan(packet) == [gate.source_page_receipt(item) for item in pages]
+        assert gate._restore_grumpy_page_plan(packet) == [gate.source_page_receipt(page)]
         evidence = gate.compact_grumpy_lane_evidence(packet["SDLC_REVIEW_EVIDENCE"])
-        assert [len(lane["route_receipts"]) for lane in evidence["lanes"]] == [len(pages), len(pages)]
-        assert packet["GATE_EXECUTION_EVIDENCE"]["all_lane_receipts_present"] is True
+        assert [len(lane["route_receipts"]) for lane in evidence["lanes"]] == [1, 1]
+        execution = packet["GATE_EXECUTION_EVIDENCE"]
+        assert execution["all_lane_receipts_present"] is True
+        assert execution["source_page_plan_verified_by_parent"] is True
+        assert execution["source_page_review_plan_count"] == len(expected_plan)
+        assert execution["source_page_review_plan_sha256"] == gate.canonical_json_sha256(expected_plan)
+        assert execution["global_receipt_set_verified_by_parent"] is True
+        assert execution["all_global_lane_receipts_present"] is True
+        assert execution["global_expected_route_receipt_count"] == expected_global_receipt_count
+        assert execution["global_route_receipt_manifest_sha256"] == expected_global_receipt_digest
 
 
 @pytest.mark.parametrize("mutation", ["pointer_unverified", "pointer_digest_changed", "conflicting_pointer_digests", "manifest_changed", "missing_receipt", "wrong_receipt", "duplicate_request", "incomplete_lane", "bad_decision", "bad_count", "untyped_indices"])

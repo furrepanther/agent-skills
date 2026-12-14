@@ -57,9 +57,13 @@ output to the review wrapper. A fallback preflight is not evidence that the
 wrapper independently enforces the same contract; that missing integration is
 a blocker for any claim of wrapper-level rejection. This skill-only fallback
 does not modify a production wrapper; wrapper integration is a separate change
-with its own tests and review. When full artifacts exceed the inline ceiling,
-the builder marks `PROVENANCE.pointer_required=true`; the wrapper must hydrate
-and verify the exact pointer before dispatching any lane.
+with its own tests and review. The fallback's default serialized storage ceiling
+is bounded to the runtime's 128 evidence chunks at 48,000 canonical-JSON bytes
+each. When full artifacts exceed the inline lane ceiling, the builder marks
+`PROVENANCE.pointer_required=true`; the wrapper must preflight the same chunk
+count and byte limits, persist and read back the exact packet, then hydrate and
+verify the exact pointer before dispatching any lane. Packets above the bounded
+aggregate cap fail before any evidence-store call.
 
 Before dispatch, the builder must reject duplicate criterion/evidence IDs and
 paths, missing criterion coverage, alias-only fields, inconsistent revision or

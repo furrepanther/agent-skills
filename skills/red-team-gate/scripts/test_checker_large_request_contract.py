@@ -203,7 +203,7 @@ def test_small_request_keeps_full_prompt_and_schema():
 
 
 def test_canonical_max_source_page_fits_the_local_request_envelope():
-    assert WRAPPER.SOURCE_REVIEW_PAGE_MAX_BYTES == 24_000
+    assert WRAPPER.SOURCE_REVIEW_PAGE_MAX_BYTES == 18_000
     assert CHECKER.SOURCE_REVIEW_PAGE_MAX_BYTES == WRAPPER.SOURCE_REVIEW_PAGE_MAX_BYTES
 
     source = ("value = 12345\n" * 3000).encode("utf-8")[:WRAPPER.SOURCE_REVIEW_PAGE_MAX_BYTES].decode("utf-8")

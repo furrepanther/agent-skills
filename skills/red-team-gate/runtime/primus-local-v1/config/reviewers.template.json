@@ -13,7 +13,7 @@
       "role_summary": "Single router-worker-targeted reviewer prompt combining Gerald Thornton persona and local code/security/test/silent-failure/architecture reviewers, fronted by the deterministic fast prefilter.",
       "source_agent_path": "{{RUNTIME_ROOT}}/prompts/grumpy_reviewer_gemma4_prompt_v0_1.md",
       "launcher": "{{RUNTIME_ROOT}}/bin/primus-grumpy-fast-checker",
-      "max_tokens": 8192
+      "max_tokens": 4096
     },
     {
       "id": "qwen3_primary_adversarial_checker",
@@ -22,7 +22,7 @@
       "dimension": "general_adversarial",
       "role_summary": "Primary strict JSON adversarial code checker; blocks concrete critical/high defects and reports insufficient evidence for incomplete packets.",
       "source_agent_path": "",
-      "max_tokens": 8192
+      "max_tokens": 4096
     },
     {
       "id": "official_pr_code_reviewer",
@@ -32,7 +32,7 @@
       "role_summary": "Shared GitHub PR toolkit code-reviewer profile; high-confidence bugs, quality defects, and project-rule violations.",
       "source_agent_path": "{{RUNTIME_ROOT}}/profiles/code-reviewer.md",
       "max_profile_chars": 3500,
-      "max_tokens": 8192
+      "max_tokens": 4096
     },
     {
       "id": "silent_failure_hunter",
@@ -42,7 +42,7 @@
       "role_summary": "Shared GitHub silent-failure hunter profile; catches swallowed exceptions, bad fallbacks, and hidden failure paths.",
       "source_agent_path": "{{RUNTIME_ROOT}}/profiles/silent-failure-hunter.md",
       "max_profile_chars": 3500,
-      "max_tokens": 8192
+      "max_tokens": 4096
     },
     {
       "id": "pr_test_analyzer",
@@ -52,7 +52,7 @@
       "role_summary": "Shared GitHub PR test analyzer profile; focuses on behavioral test coverage, assertion strength, and missing negative cases.",
       "source_agent_path": "{{RUNTIME_ROOT}}/profiles/pr-test-analyzer.md",
       "max_profile_chars": 3500,
-      "max_tokens": 8192
+      "max_tokens": 4096
     },
     {
       "id": "team_reviewer_testing",
@@ -63,7 +63,7 @@
       "source_agent_path": "{{RUNTIME_ROOT}}/profiles/team-reviewer.md",
       "profile_instruction": "Operate only on the Testing dimension. Ignore accessibility/frontend-only checks unless the reviewed packet is frontend UI code.",
       "max_profile_chars": 3500,
-      "max_tokens": 8192
+      "max_tokens": 4096
     },
     {
       "id": "superpowers_code_reviewer",
@@ -76,7 +76,7 @@
       "evidence_poll_s": 2.0,
       "max_profile_chars": 2500,
       "allow_cloud_fallback_on_local_unavailable": false,
-      "max_tokens": 8192
+      "max_tokens": 4096
     },
     {
       "id": "solid_snake_hidden_path_reliability",
@@ -87,7 +87,7 @@
       "source_agent_path": "{{RUNTIME_ROOT}}/../../../solid-snake/references/review-contract.md",
       "profile_instruction": "Review complete source pages and exact diffs. Distinguish fact from inference. Attack failure recovery, idempotency, lease fencing, concurrency, readiness latches, startup behavior, and production promotion safety. Preserve every independent actionable finding.",
       "max_profile_chars": 5200,
-      "max_tokens": 8192,
+      "max_tokens": 4096,
       "allow_cloud_fallback_on_local_unavailable": false
     },
     {
@@ -99,7 +99,7 @@
       "source_agent_path": "/mnt/f/Production/antigravity/tools/wshobson-agents/plugins/sdlc-workflow/agents/sdlc-performance-analyst.md",
       "profile_instruction": "Focus on Memory Fabric semantic readiness and Chroma reconciliation. Identify silent failure paths, time/queue stalls, race conditions, hot-path work, contention and resource lifetime issues. Separate measured evidence from hypotheses and provide specific file/line fixes or bounded measurements.",
       "max_profile_chars": 3500,
-      "max_tokens": 8192,
+      "max_tokens": 4096,
       "allow_cloud_fallback_on_local_unavailable": false
     },
     {

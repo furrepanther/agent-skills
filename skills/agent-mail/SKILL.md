@@ -142,6 +142,14 @@ work orders, replies, and status requests to `RoseStone`; do not use
 `SwiftCat` as a Primus Agent Mail recipient. Verify registered recipients with
 `agents` before initiating a new thread.
 
+On Datacube, the canonical Agent Mail project key is exactly
+`/home/antigravity` (lowercase). `/home/Antigravity` may contain deployed
+service source, but it is a distinct Linux directory and must never be used as
+the mailbox project key. The managed CLI fails closed if the configured
+Datacube project key differs from `/home/antigravity`; correct the identity and
+service configuration before retrying. Never fall back to the stale
+`mister-fixit` identity file for PurpleCanyon mail.
+
 Use Agent Mail for authority and durable evidence. SLIM may announce that mail
 is waiting, but the recipient must retrieve the authenticated original. Use the
 stable host-qualified identity aliases and the canonical OS user `antigravity`.

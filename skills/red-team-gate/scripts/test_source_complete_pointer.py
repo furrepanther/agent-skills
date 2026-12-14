@@ -236,27 +236,77 @@ def main() -> int:
     }
     _, inline_delivery = module._source_artifacts_from_full_artifacts(inline_full)
     inline_full["PROVENANCE"]["source_delivery"] = inline_delivery
-    assert module.require_inline_grumpy_source(inline_full, 12_000) > 12_000
+    assert module.require_inline_grumpy_source(inline_full, 12_000) == 12_000
+
+    # A provenance projection must retain the exact attestation when complete
+    # inline source bytes are still present. Regression: a 760-character
+    # provenance budget previously discarded the 780-character attestation,
+    # and the child correctly rejected the now-unverifiable source bytes.
+    compaction_artifacts = []
+    for index in range(6):
+        path = f"repo/inline-{index}.py"
+        source = f"print({index})\n"
+        compaction_artifacts.append({
+            "path": path,
+            "content": source,
+            "file_sha256_full": module._source_content_sha256(source, path),
+            "size_bytes": len(source.encode("utf-8")),
+        })
+    compaction_packet = {"FULL_ARTIFACTS": compaction_artifacts, "PROVENANCE": {}}
+    projected_artifacts, compaction_delivery = module._source_artifacts_from_full_artifacts(
+        compaction_packet
+    )
+    assert projected_artifacts is not None and compaction_delivery is not None
+    assert len(json.dumps(compaction_delivery, ensure_ascii=True, separators=(",", ":"))) > 760
+    compaction_provenance = {
+        "repo_or_scope": "source-delivery compaction regression",
+        "base_revision": "a" * 40,
+        "provenance_verified": True,
+        "complete_packet": True,
+        "artifact_refs": [item["path"] for item in compaction_artifacts],
+        "source_delivery": compaction_delivery,
+        "builder_version": "discardable bookkeeping",
+    }
+    compacted_provenance = module.compact_packet_section_for_key(
+        "PROVENANCE", compaction_provenance, 760
+    )
+    assert compacted_provenance["source_delivery"] == compaction_delivery
+    module.validate_source_artifact_delivery({
+        "PROVENANCE": compacted_provenance,
+        "SOURCE_ARTIFACTS": projected_artifacts,
+    })
+    tampered_provenance = module.deep_copy_json(compacted_provenance)
+    tampered_provenance["source_delivery"]["source_artifacts_sha256"] = "0" * 64
+    try:
+        module.validate_source_artifact_delivery({
+            "PROVENANCE": tampered_provenance,
+            "SOURCE_ARTIFACTS": projected_artifacts,
+        })
+    except ValueError as exc:
+        assert "attestation does not match" in str(exc)
+    else:
+        raise AssertionError("tampered source_delivery attestation was accepted")
+
+    forced_complete = {
+        **inline_full,
+        "PROVENANCE": {"require_temporary_evidence_pointer": True},
+    }
+    assert module.require_inline_grumpy_source(forced_complete, 12_000) == 12_000
     try:
         module.require_inline_grumpy_source(
-            {**inline_full, "PROVENANCE": {"require_temporary_evidence_pointer": True}}, 12_000
+            {"PROVENANCE": {"require_temporary_evidence_pointer": True}}, 12_000
         )
     except ValueError as exc:
-        assert "Grumpy source-page delivery" in str(exc)
+        assert "complete FULL_ARTIFACTS" in str(exc)
     else:
-        raise AssertionError("unreviewed Grumpy pointer path was accepted")
+        raise AssertionError("unhydratable pointer-backed source was accepted")
     too_large = {**artifact, "content": "x" * 70_000}
     too_large["file_sha256_full"] = module._source_content_sha256(too_large["content"], too_large["path"])
     too_large["size_bytes"] = len(too_large["content"].encode("utf-8"))
     large_packet = {"TASK": "large", "PROVENANCE": {}, "FULL_ARTIFACTS": [too_large], "SOURCE_ARTIFACTS": [too_large]}
     _, large_delivery = module._source_artifacts_from_full_artifacts(large_packet)
     large_packet["PROVENANCE"]["source_delivery"] = large_delivery
-    try:
-        module.require_inline_grumpy_source(large_packet, 12_000)
-    except ValueError as exc:
-        assert "Grumpy source-page delivery" in str(exc)
-    else:
-        raise AssertionError("oversized Grumpy source packet was accepted")
+    assert module.require_inline_grumpy_source(large_packet, 12_000) == 12_000
     packet = {
         "TASK": "large source packet",
         "ACCEPTANCE_CRITERIA": ["pointer transport is reachable"],
@@ -336,6 +386,15 @@ def main() -> int:
     assert [page["page_index"] for page in lane_packet_pages if page] == list(
         range(len(pages))
     )
+    assert all(not packet.get("SOURCE_FILE_SAMPLES") for packet in lane_packets)
+    assert all(
+        packet["SOURCE_DELIVERY"]["source_file_sha256_full"]
+        == packet["SOURCE_PAGES"][0]["file_sha256_full"]
+        and packet["SOURCE_DELIVERY"]["changed_path_index_count"] == 1
+        and packet["SOURCE_DELIVERY"]["source_file_role"] == "changed"
+        and module._source_paths_from_diff(packet["DIFF_OR_FILES"]) == ["repo/example.py"]
+        for packet in lane_packets
+    )
     assert page_packet["SOURCE_FILE_SAMPLES"].startswith("0\t")
     assert page_packet["SOURCE_DELIVERY"]["file_sample_bytes_per_file"] == 32
     assert page_packet["SOURCE_DELIVERY"]["file_sample_total_bytes"] == len(
@@ -351,6 +410,58 @@ def main() -> int:
         pass
     else:
         raise AssertionError("source sample path tampering was accepted")
+    tampered_path_index = module.deep_copy_json(lane_packets[0])
+    tampered_path_index["DIFF_OR_FILES"] = ["repo/not-the-reviewed-file.py"]
+    try:
+        module.validate_source_review_page_delivery(tampered_path_index)
+    except ValueError as exc:
+        assert "path index" in str(exc)
+    else:
+        raise AssertionError("pointer-backed source page accepted a substituted path index")
+    mismatched_manifest = module.deep_copy_json(result)
+    mismatched_manifest["DIFF_OR_FILES"] = ["repo/not-the-reviewed-file.py"]
+    try:
+        module._source_page_path_index_packet(mismatched_manifest)
+    except ValueError as exc:
+        assert "changed and supporting" in str(exc)
+    else:
+        raise AssertionError("source-page compaction accepted a path index that omitted artifacts")
+    supporting_text = "unchanged supporting context\n"
+    supporting_artifact = {
+        "path": "repo/support.py",
+        "content": supporting_text,
+        "file_sha256_full": module._source_content_sha256(supporting_text, "repo/support.py"),
+        "size_bytes": len(supporting_text.encode("utf-8")),
+    }
+    supporting_packet = module.deep_copy_json(result)
+    supporting_packet["FULL_ARTIFACTS"].append(supporting_artifact)
+    supporting_packet["PROVENANCE"]["supporting_artifact_refs"] = ["repo/support.py"]
+    supporting_packet["PROVENANCE"]["full_artifacts_transport"] = module.full_artifacts_transport_attestation(
+        supporting_packet
+    )
+    supporting_pages = module._source_review_pages_from_artifacts(
+        supporting_packet["FULL_ARTIFACTS"], page_bytes=400
+    )
+    support_page = next(page for page in supporting_pages if page["path"] == "repo/support.py")
+    support_index_packet = module._source_page_path_index_packet(supporting_packet)
+    assert module._source_paths_from_diff(support_index_packet["DIFF_OR_FILES"]) == ["repo/example.py"]
+    support_page_packet = module._attach_source_review_page(
+        support_index_packet,
+        pointer=provenance["temporary_evidence_pointer"],
+        source_page=support_page,
+        source_samples=None,
+        lane_id="source-supporting-context-regression",
+    )
+    module.validate_source_review_page_delivery(support_page_packet)
+    assert support_page_packet["SOURCE_DELIVERY"]["source_file_role"] == "supporting"
+    mismarked_support = module.deep_copy_json(support_page_packet)
+    mismarked_support["SOURCE_DELIVERY"]["source_file_role"] = "changed"
+    try:
+        module.validate_source_review_page_delivery(mismarked_support)
+    except ValueError as exc:
+        assert "source-file role" in str(exc)
+    else:
+        raise AssertionError("supporting source page was accepted with a changed-file role")
     normalized, _, _ = module.checker_normalized_packet(page_packet)
     assert normalized["SOURCE_PAGES"][0]["content"] == pages[0]["content"]
     assert normalized["SOURCE_DELIVERY"]["reviewer_receipt"] is True

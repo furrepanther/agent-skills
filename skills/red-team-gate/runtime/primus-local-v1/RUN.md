@@ -11,9 +11,16 @@
    side effects.
 3. Construct the packet with the shared builder and verify its serialized
    digest before dispatch.
-4. Preflight every source-page request with the exact checker serializer. All
-   pages must remain within the shared 60 KiB request ceiling; an oversized
-   page is a delivery failure and must be split and rechecked before dispatch.
+4. Preflight every full-source and Grumpy page request with the exact child
+   request builder and live router prompt-budget guard. Source pages are capped
+   at 18,000 UTF-8 bytes and complete serialized local requests at 60 KiB; an
+   oversized page or request is a delivery failure and must be split and
+   rechecked before dispatch. Grumpy receives only the current page's route
+   receipts plus parent-verified global page-plan and receipt-manifest digests;
+   the parent must validate every full-source receipt before dispatch. Preflight
+   Solid Snake's explicitly selected, byte-attested excerpt packets separately
+   and keep each under its 12 KiB limit. Record that lane as focused excerpt
+   coverage, never as full-page coverage.
 5. Run `bin/run-red-team-gate` with `--local`, an explicit input packet, an
    output file, and a task-scoped raw-output directory under `/tmp`.
 6. Require all enabled lanes, Grumpy, inline documentation, and cleanup proof

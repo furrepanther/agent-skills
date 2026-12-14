@@ -34,6 +34,7 @@ _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _DEFAULT_DATACUBE_IDENTITY = Path(
     "/mnt/f/Production/antigravity/runtime/mcp_agent_mail.codex.identity.env"
 )
+_CANONICAL_DATACUBE_PROJECT = "/home/antigravity"
 
 
 class AgentMailAuthError(RuntimeError):
@@ -42,12 +43,39 @@ class AgentMailAuthError(RuntimeError):
 
 def _identity_path() -> Path:
     configured = os.environ.get("ANTIGRAVITY_AGENT_MAIL_IDENTITY_ENV", "").strip()
-    if configured:
-        return Path(configured)
     host = socket.gethostname().split(".", 1)[0].lower()
     if host.startswith("datacube"):
+        if configured and Path(configured).resolve(strict=False) != _DEFAULT_DATACUBE_IDENTITY.resolve(strict=False):
+            raise AgentMailAuthError(
+                "Datacube Agent Mail requires the canonical Codex identity file; refusing an alternate identity path"
+            )
         return _DEFAULT_DATACUBE_IDENTITY
+    if configured:
+        return Path(configured)
     raise AgentMailAuthError("managed Agent Mail identity path is not configured for this host")
+
+
+def _canonical_active_project_key(host_name: str | None = None) -> str | None:
+    """Return the host's canonical mailbox project key when it is fixed by policy."""
+    host = (host_name or socket.gethostname()).split(".", 1)[0].lower()
+    if host.startswith("datacube"):
+        # Datacube's active Agent Mail project is case-sensitive on Linux.
+        # The deployed service source may live under /home/Antigravity, but
+        # that source directory is not the mailbox project key.
+        return _CANONICAL_DATACUBE_PROJECT
+    configured = os.environ.get("ANTIGRAVITY_AGENT_MAIL_PROJECT_KEY", "").strip()
+    return configured or None
+
+
+def _validate_active_project(identity: dict[str, str], host_name: str | None = None) -> None:
+    expected = _canonical_active_project_key(host_name)
+    if expected is None:
+        return
+    actual = identity.get("AGENT_MAIL_PROJECT", "").strip()
+    if actual != expected:
+        raise AgentMailAuthError(
+            f"managed Agent Mail project mismatch: expected {expected!r}, configured {actual!r}"
+        )
 
 
 def _parse_identity_value(raw: str) -> str:
@@ -374,6 +402,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv or sys.argv[1:])
     try:
         identity = _load_identity(_identity_path())
+        _validate_active_project(identity)
         common = {
             "project_key": identity["AGENT_MAIL_PROJECT"],
             "agent_name": identity["AGENT_MAIL_AGENT"],
