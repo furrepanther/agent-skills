@@ -5860,9 +5860,18 @@ def preflight_all_lane_source_packets_before_pointer(
 
     pages = _source_review_pages_from_artifacts(artifacts)
     candidate = deep_copy_json(original)
+    # The real run projects FULL_ARTIFACTS into SOURCE_ARTIFACTS before this
+    # preflight so Grumpy can validate reviewer-visible bytes.  This preflight
+    # is sizing the later pointer-backed page packets, however; retaining that
+    # inline projection makes full_artifacts_transport_attestation() label the
+    # provisional packet inline_complete_bytes, which the page path-index
+    # correctly rejects as not pointer-backed.  Mirror the post-pointer packet
+    # shape without mutating the caller's packet.
+    candidate.pop("SOURCE_ARTIFACTS", None)
     provenance = candidate.get("PROVENANCE")
     if not isinstance(provenance, dict):
         raise ValueError("pre-pointer source sizing requires typed provenance")
+    provenance.pop("source_delivery", None)
     transport = full_artifacts_transport_attestation(candidate)
     if not isinstance(transport, dict):
         raise ValueError("pre-pointer source sizing requires complete-artifact transport attestation")

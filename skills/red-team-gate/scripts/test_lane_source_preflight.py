@@ -212,6 +212,41 @@ def test_source_page_preflight_rejects_missing_pointer_instead_of_skipping_bytes
         )
 
 
+def test_pointer_sizing_uses_pointer_transport_after_grumpy_source_projection():
+    source = "def example():\n    return 'complete source bytes'\n"
+    path = "module.py"
+    artifact = {
+        "path": path,
+        "content": source,
+        "file_sha256_full": gate._source_content_sha256(source, path),
+        "size_bytes": len(source.encode("utf-8")),
+    }
+    original = _packet(2)
+    original["FULL_ARTIFACTS"] = [artifact]
+    original["SOURCE_ARTIFACTS"] = [artifact]
+    original["PROVENANCE"]["require_temporary_evidence_pointer"] = True
+    original["PROVENANCE"]["source_delivery"] = {
+        "transport": "inline_complete_bytes",
+        "complete_bytes_stored": True,
+        "inline_bytes_in_lane": True,
+    }
+
+    # This is the state immediately before pointer sizing in main(): Grumpy's
+    # source projection exists, but all SDLC source pages will use the verified
+    # temporary pointer and must be preflighted as pointer-backed.
+    gate.preflight_all_lane_source_packets_before_pointer(
+        original,
+        [{"id": "qwen3_primary_adversarial_checker", "status": "enabled"}],
+        12_288,
+    )
+
+    # Preflight is observational: it must not erase Grumpy's inline bytes or
+    # claim that a durable pointer has already been written.
+    assert original["SOURCE_ARTIFACTS"] == [artifact]
+    assert original["PROVENANCE"]["source_delivery"]["transport"] == "inline_complete_bytes"
+    assert "temporary_evidence_pointer" not in original["PROVENANCE"]
+
+
 def test_pointer_backed_page_packet_does_not_copy_producer_full_artifacts(monkeypatch):
     source = "def example():\n    return 'reviewed page bytes'\n"
     artifact = {
