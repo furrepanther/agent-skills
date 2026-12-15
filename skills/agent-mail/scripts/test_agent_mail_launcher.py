@@ -1,3 +1,4 @@
+import os
 import subprocess
 import unittest
 from pathlib import Path
@@ -9,23 +10,31 @@ PREFLIGHT = SCRIPT_DIR / "verify-agent-mail.sh"
 
 
 class AgentMailLauncherTests(unittest.TestCase):
-    def test_datacube_preflight_reports_canonical_runtime_paths(self):
+    def test_launcher_defaults_to_canonical_lowercase_runtime_paths(self):
+        source = LAUNCHER.read_text(encoding="utf-8")
+        self.assertIn('canonical_home="/home/antigravity"', source)
+        self.assertIn('canonical_python="$canonical_home/.venvs/agent-mail/bin/python"', source)
+        self.assertIn('canonical_source_root="$canonical_home/mcp_agent_mail/src"', source)
+        self.assertIn(
+            'if [[ "$python_bin" != "$canonical_python" || "$source_root" != "$canonical_source_root" ]]',
+            source,
+        )
+
+    def test_launcher_rejects_uppercase_home_override(self):
         completed = subprocess.run(
-            [str(PREFLIGHT)],
+            [str(LAUNCHER), "--verify"],
             cwd=SCRIPT_DIR,
+            env={
+                **os.environ,
+                "ANTIGRAVITY_AGENT_MAIL_PYTHON_BIN": "/home/Antigravity/.venvs/agent-mail/bin/python",
+            },
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             check=False,
         )
-        self.assertEqual(completed.returncode, 0, completed.stdout)
-        self.assertEqual(
-            completed.stdout.splitlines(),
-            [
-                "agent_mail_python=/home/antigravity/.venvs/agent-mail/bin/python",
-                "agent_mail_source=/mnt/linuxdata/Github/mcp_agent_mail/src",
-            ],
-        )
+        self.assertEqual(completed.returncode, 78, completed.stdout)
+        self.assertIn("does not match the canonical lowercase runtime paths", completed.stdout)
 
     def test_launcher_rejects_case_variant_home_before_cli_execution(self):
         source = LAUNCHER.read_text(encoding="utf-8")
@@ -33,10 +42,8 @@ class AgentMailLauncherTests(unittest.TestCase):
         executable_check = source.index('if [[ -z "$python_bin" || ! -x "$python_bin" ]]')
         self.assertLess(guard_call, executable_check)
         self.assertIn('reject_noncanonical_antigravity_component "$source_root"', source)
-        self.assertIn(
-            '/home/antigravity/.venvs/agent-mail/bin/python',
-            source,
-        )
+        self.assertIn('canonical_python="$canonical_home/.venvs/agent-mail/bin/python"', source)
+        self.assertIn('canonical_source_root="$canonical_home/mcp_agent_mail/src"', source)
         self.assertNotIn('/home/Antigravity', source)
 
 
