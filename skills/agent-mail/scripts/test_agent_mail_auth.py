@@ -64,6 +64,16 @@ class AgentMailAuthTests(unittest.TestCase):
         args = MODULE._parse_args(["inbox", "--since", "2026-11-02T16:00:00+00:00"])
         self.assertEqual(args.since_ts, "2026-11-02T16:00:00+00:00")
 
+    def test_inbox_requires_both_keyset_cursor_fields(self) -> None:
+        args = MODULE._parse_args(
+            ["inbox", "--before-ts", "2026-11-02T16:00:00+00:00", "--before-id", "12026", "--unread-only"]
+        )
+        self.assertEqual(args.before_ts, "2026-11-02T16:00:00+00:00")
+        self.assertEqual(args.before_id, 12026)
+        self.assertTrue(args.unread_only)
+        with self.assertRaises(SystemExit):
+            MODULE._parse_args(["inbox", "--before-id", "12026"])
+
     def test_agents_uses_the_active_project_slug(self) -> None:
         self.assertEqual(MODULE._parse_args(["agents"]).operation, "agents")
         self.assertEqual(MODULE._project_slug("/home/antigravity"), "home-antigravity")
@@ -217,9 +227,23 @@ class AgentMailAuthTests(unittest.TestCase):
             "AGENT_MAIL_URL": "http://127.0.0.1:8766/api/",
             "_token": "secret-token",
         }
-        result = MODULE._call_tool(identity, "fetch_inbox", {"registration_token": identity["_token"]})
+        result = MODULE._call_tool(
+            identity,
+            "fetch_inbox",
+            {
+                "registration_token": identity["_token"],
+                "before_ts": "2026-11-02T16:00:00+00:00",
+                "before_id": 12026,
+                "unread_only": True,
+            },
+        )
         request_body = mocked_urlopen.call_args.args[0].data.decode("utf-8")
         self.assertIn("secret-token", request_body)
+        request_payload = json.loads(request_body)
+        arguments = request_payload["params"]["arguments"]
+        self.assertEqual(arguments["before_ts"], "2026-11-02T16:00:00+00:00")
+        self.assertEqual(arguments["before_id"], 12026)
+        self.assertTrue(arguments["unread_only"])
         self.assertEqual(MODULE._redact(result)["token"], "[redacted]")
         self.assertEqual(MODULE._redact("reply secret-token", ("secret-token",)), "reply [redacted]")
 

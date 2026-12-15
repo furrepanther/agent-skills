@@ -54,6 +54,8 @@ than passing a registration token yourself:
 ```bash
 agent-mail inbox --limit 20 --include-bodies
 agent-mail inbox --since 2026-11-02T00:00:00+00:00 --include-bodies
+agent-mail inbox --limit 100 --unread-only --include-bodies
+agent-mail inbox --limit 100 --before-ts OLDEST_CREATED_TS --before-id OLDEST_MESSAGE_ID --unread-only
 agent-mail agents
 agent-mail contacts
 agent-mail contact-request --to AGENT_NAME --reason-file CONTACT.md

@@ -351,6 +351,9 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     inbox.add_argument("--include-bodies", action="store_true")
     inbox.add_argument("--max-body-chars", type=_positive_int, default=2400)
     inbox.add_argument("--since", dest="since_ts", metavar="ISO_8601")
+    inbox.add_argument("--before-ts", metavar="ISO_8601")
+    inbox.add_argument("--before-id", type=_positive_int)
+    inbox.add_argument("--unread-only", action="store_true")
 
     subparsers.add_parser("agents", help="List agents registered in the active project")
     subparsers.add_parser("contacts", help="List the caller's outbound contact approvals")
@@ -389,7 +392,10 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     ack = subparsers.add_parser("ack", help="Acknowledge a handled Agent Mail message")
     ack.add_argument("--message-id", type=_positive_int, required=True)
 
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.operation == "inbox" and bool(args.before_ts) != bool(args.before_id):
+        parser.error("--before-ts and --before-id must be supplied together for keyset pagination")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -411,7 +417,13 @@ def main(argv: list[str] | None = None) -> int:
                     "limit": min(args.limit, 100),
                     "urgent_only": bool(args.urgent_only),
                     "include_bodies": bool(args.include_bodies),
+                    "unread_only": bool(args.unread_only),
                     **({"since_ts": args.since_ts} if args.since_ts else {}),
+                    **(
+                        {"before_ts": args.before_ts, "before_id": args.before_id}
+                        if args.before_ts and args.before_id
+                        else {}
+                    ),
                 },
             )
             if args.include_bodies:
