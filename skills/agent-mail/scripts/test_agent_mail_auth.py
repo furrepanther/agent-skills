@@ -32,6 +32,11 @@ class FakeResponse:
 
 
 class AgentMailAuthTests(unittest.TestCase):
+    def setUp(self) -> None:
+        host_patch = mock.patch.object(MODULE.socket, "gethostname", return_value="testhost")
+        host_patch.start()
+        self.addCleanup(host_patch.stop)
+
     def test_identity_loads_without_emitting_token(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             identity_path = Path(directory) / "identity.env"
@@ -61,7 +66,36 @@ class AgentMailAuthTests(unittest.TestCase):
 
     def test_agents_uses_the_active_project_slug(self) -> None:
         self.assertEqual(MODULE._parse_args(["agents"]).operation, "agents")
-        self.assertEqual(MODULE._project_slug("/home/Antigravity"), "home-antigravity")
+        self.assertEqual(MODULE._project_slug("/home/antigravity"), "home-antigravity")
+
+    def test_datacube_identity_path_defaults_to_purplecanyon_file(self) -> None:
+        with mock.patch.dict(MODULE.os.environ, {}, clear=True):
+            with mock.patch.object(MODULE.socket, "gethostname", return_value="datacube"):
+                self.assertEqual(
+                    MODULE._identity_path(),
+                    Path("/mnt/f/Production/antigravity/runtime/mcp_agent_mail.purplecanyon.identity.env"),
+                )
+
+    def test_noncanonical_identity_home_is_rejected(self) -> None:
+        stale_home = "/home/" + chr(65) + "ntigravity/.codex/identity.env"
+        with mock.patch.dict(MODULE.os.environ, {"ANTIGRAVITY_AGENT_MAIL_IDENTITY_ENV": stale_home}):
+            with self.assertRaisesRegex(MODULE.AgentMailAuthError, "noncanonical"):
+                MODULE._identity_path()
+
+    def test_datacube_identity_requires_canonical_project_and_agent(self) -> None:
+        with mock.patch.object(MODULE.socket, "gethostname", return_value="datacube"):
+            MODULE._validate_host_identity(
+                {"AGENT_MAIL_PROJECT": "/home/antigravity", "AGENT_MAIL_AGENT": "PurpleCanyon"}
+            )
+            stale_home = "/home/" + chr(65) + "ntigravity"
+            with self.assertRaisesRegex(MODULE.AgentMailAuthError, "must be /home/antigravity"):
+                MODULE._validate_host_identity(
+                    {"AGENT_MAIL_PROJECT": stale_home, "AGENT_MAIL_AGENT": "PurpleCanyon"}
+                )
+            with self.assertRaisesRegex(MODULE.AgentMailAuthError, "must be PurpleCanyon"):
+                MODULE._validate_host_identity(
+                    {"AGENT_MAIL_PROJECT": "/home/antigravity", "AGENT_MAIL_AGENT": "GreenStone"}
+                )
 
     def test_contacts_is_a_read_only_operation(self) -> None:
         self.assertEqual(MODULE._parse_args(["contacts"]).operation, "contacts")

@@ -32,8 +32,10 @@ _IDENTITY_FIELDS = {
 _SECRET_FIELD_MARKERS = ("token", "secret", "authorization", "password", "credential")
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _DEFAULT_DATACUBE_IDENTITY = Path(
-    "/mnt/f/Production/antigravity/runtime/mcp_agent_mail.codex.identity.env"
+    "/mnt/f/Production/antigravity/runtime/mcp_agent_mail.purplecanyon.identity.env"
 )
+_CANONICAL_DATACUBE_PROJECT = "/home/antigravity"
+_CANONICAL_DATACUBE_AGENT = "PurpleCanyon"
 
 
 class AgentMailAuthError(RuntimeError):
@@ -43,11 +45,24 @@ class AgentMailAuthError(RuntimeError):
 def _identity_path() -> Path:
     configured = os.environ.get("ANTIGRAVITY_AGENT_MAIL_IDENTITY_ENV", "").strip()
     if configured:
-        return Path(configured)
+        path = Path(configured)
+        if any(part.casefold() == "antigravity" and part != "antigravity" for part in path.parts):
+            raise AgentMailAuthError("Agent Mail identity path uses a noncanonical Antigravity directory")
+        return path
     host = socket.gethostname().split(".", 1)[0].lower()
     if host.startswith("datacube"):
         return _DEFAULT_DATACUBE_IDENTITY
     raise AgentMailAuthError("managed Agent Mail identity path is not configured for this host")
+
+
+def _validate_host_identity(identity: dict[str, str]) -> None:
+    host = socket.gethostname().split(".", 1)[0].lower()
+    if not host.startswith("datacube"):
+        return
+    if identity.get("AGENT_MAIL_PROJECT") != _CANONICAL_DATACUBE_PROJECT:
+        raise AgentMailAuthError("Datacube Agent Mail project must be /home/antigravity")
+    if identity.get("AGENT_MAIL_AGENT") != _CANONICAL_DATACUBE_AGENT:
+        raise AgentMailAuthError("Datacube Agent Mail identity must be PurpleCanyon")
 
 
 def _parse_identity_value(raw: str) -> str:
@@ -374,6 +389,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv or sys.argv[1:])
     try:
         identity = _load_identity(_identity_path())
+        _validate_host_identity(identity)
         common = {
             "project_key": identity["AGENT_MAIL_PROJECT"],
             "agent_name": identity["AGENT_MAIL_AGENT"],

@@ -20,8 +20,8 @@ fi
 host_name="$(/usr/bin/hostname -s 2>/dev/null | /usr/bin/tr '[:upper:]' '[:lower:]')"
 case "$host_name" in
   datacube*)
-    python_bin="/home/Antigravity/.venv-antigravity/bin/python"
-    source_root="/home/Antigravity/mcp_agent_mail/src"
+    python_bin="${ANTIGRAVITY_AGENT_MAIL_PYTHON_BIN:-/home/antigravity/.venvs/agent-mail/bin/python}"
+    source_root="${MCP_AGENT_MAIL_SRC_ROOT:-/mnt/linuxdata/Github/mcp_agent_mail/src}"
     ;;
   primus*)
     python_bin="${ANTIGRAVITY_AGENT_MAIL_PYTHON_BIN:-}"
@@ -32,6 +32,22 @@ case "$host_name" in
     exit 78
     ;;
 esac
+
+# Reject case-variant Antigravity path components before resolving executables
+# or source. A stale override must never revive the retired home directory.
+reject_noncanonical_antigravity_component() {
+  local value="$1" component
+  local -a components
+  IFS='/' read -r -a components <<< "$value"
+  for component in "${components[@]}"; do
+    if [[ "${component,,}" == "antigravity" && "$component" != "antigravity" ]]; then
+      printf '%s\n' 'Agent Mail path uses a noncanonical Antigravity directory component.' >&2
+      exit 78
+    fi
+  done
+}
+reject_noncanonical_antigravity_component "$python_bin"
+reject_noncanonical_antigravity_component "$source_root"
 
 if [[ -z "$python_bin" || ! -x "$python_bin" ]]; then
   printf '%s\n' 'Agent Mail managed Python is unavailable; repair the host launcher configuration.' >&2

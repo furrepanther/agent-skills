@@ -63,6 +63,13 @@ agent-mail reply --message-id MESSAGE_ID --to ORIGINAL_SENDER --body-file RESULT
 agent-mail ack --message-id MESSAGE_ID
 ```
 
+On Datacube, the managed Agent Mail client uses
+`/home/antigravity/.venvs/agent-mail/bin/python`, the source at
+`/mnt/linuxdata/Github/mcp_agent_mail/src`, and the PurpleCanyon identity file
+at `/mnt/f/Production/antigravity/runtime/mcp_agent_mail.purplecanyon.identity.env`.
+The project key must be exactly `/home/antigravity`. Reject stale path or
+identity overrides that reintroduce a differently cased `Antigravity` home.
+
 `inbox`, `agents`, and `contacts` are read-only. Use `agents` before a new send
 to discover the registered recipient name in the active project. Use `contacts`
 to verify the caller's outbound approval state; do not infer approval from a
