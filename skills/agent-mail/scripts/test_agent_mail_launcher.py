@@ -46,6 +46,25 @@ class AgentMailLauncherTests(unittest.TestCase):
         self.assertIn('canonical_source_root="$canonical_home/mcp_agent_mail/src"', source)
         self.assertNotIn('/home/Antigravity', source)
 
+    def test_required_preflight_delegates_to_launcher_and_rejects_uppercase_override(self):
+        completed = subprocess.run(
+            [str(PREFLIGHT)],
+            cwd=SCRIPT_DIR,
+            env={
+                **os.environ,
+                "ANTIGRAVITY_AGENT_MAIL_PYTHON_BIN": "/home/Antigravity/.venvs/agent-mail/bin/python",
+            },
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 78, completed.stdout)
+        self.assertIn(
+            "Agent Mail launcher override does not match the canonical lowercase runtime paths",
+            completed.stdout,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
