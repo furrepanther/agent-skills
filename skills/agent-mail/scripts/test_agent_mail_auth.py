@@ -67,6 +67,8 @@ class AgentMailAuthTests(unittest.TestCase):
     def test_agents_uses_the_active_project_slug(self) -> None:
         self.assertEqual(MODULE._parse_args(["agents"]).operation, "agents")
         self.assertEqual(MODULE._project_slug("/home/antigravity"), "home-antigravity")
+        legacy_case = "/home/" + chr(65) + "ntigravity"
+        self.assertEqual(MODULE._project_slug(legacy_case), "home-antigravity")
 
     def test_datacube_identity_path_defaults_to_purplecanyon_file(self) -> None:
         with mock.patch.dict(MODULE.os.environ, {}, clear=True):
@@ -95,6 +97,21 @@ class AgentMailAuthTests(unittest.TestCase):
             with self.assertRaisesRegex(MODULE.AgentMailAuthError, "must be PurpleCanyon"):
                 MODULE._validate_host_identity(
                     {"AGENT_MAIL_PROJECT": "/home/antigravity", "AGENT_MAIL_AGENT": "GreenStone"}
+                )
+
+    def test_primus_identity_requires_canonical_project_and_agent(self) -> None:
+        with mock.patch.object(MODULE.socket, "gethostname", return_value="primus-wsl"):
+            legacy_case = "/home/" + chr(65) + "ntigravity"
+            MODULE._validate_host_identity(
+                {"AGENT_MAIL_PROJECT": "/home/antigravity", "AGENT_MAIL_AGENT": "RoseStone"}
+            )
+            with self.assertRaisesRegex(MODULE.AgentMailAuthError, "project must be /home/antigravity"):
+                MODULE._validate_host_identity(
+                    {"AGENT_MAIL_PROJECT": legacy_case, "AGENT_MAIL_AGENT": "RoseStone"}
+                )
+            with self.assertRaisesRegex(MODULE.AgentMailAuthError, "identity must be RoseStone"):
+                MODULE._validate_host_identity(
+                    {"AGENT_MAIL_PROJECT": "/home/antigravity", "AGENT_MAIL_AGENT": "SwiftCat"}
                 )
 
     def test_contacts_is_a_read_only_operation(self) -> None:

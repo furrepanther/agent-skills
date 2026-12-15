@@ -34,8 +34,11 @@ _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _DEFAULT_DATACUBE_IDENTITY = Path(
     "/mnt/f/Production/antigravity/runtime/mcp_agent_mail.purplecanyon.identity.env"
 )
-_CANONICAL_DATACUBE_PROJECT = "/home/antigravity"
-_CANONICAL_DATACUBE_AGENT = "PurpleCanyon"
+_CANONICAL_PROJECT_KEY = "/home/antigravity"
+_CANONICAL_AGENT_BY_HOST = {
+    "datacube": "PurpleCanyon",
+    "primus": "RoseStone",
+}
 
 
 class AgentMailAuthError(RuntimeError):
@@ -57,12 +60,16 @@ def _identity_path() -> Path:
 
 def _validate_host_identity(identity: dict[str, str]) -> None:
     host = socket.gethostname().split(".", 1)[0].lower()
-    if not host.startswith("datacube"):
+    expected_agent = next(
+        (agent for host_prefix, agent in _CANONICAL_AGENT_BY_HOST.items() if host.startswith(host_prefix)),
+        None,
+    )
+    if expected_agent is None:
         return
-    if identity.get("AGENT_MAIL_PROJECT") != _CANONICAL_DATACUBE_PROJECT:
-        raise AgentMailAuthError("Datacube Agent Mail project must be /home/antigravity")
-    if identity.get("AGENT_MAIL_AGENT") != _CANONICAL_DATACUBE_AGENT:
-        raise AgentMailAuthError("Datacube Agent Mail identity must be PurpleCanyon")
+    if identity.get("AGENT_MAIL_PROJECT") != _CANONICAL_PROJECT_KEY:
+        raise AgentMailAuthError(f"{host} Agent Mail project must be {_CANONICAL_PROJECT_KEY}")
+    if identity.get("AGENT_MAIL_AGENT") != expected_agent:
+        raise AgentMailAuthError(f"{host} Agent Mail identity must be {expected_agent}")
 
 
 def _parse_identity_value(raw: str) -> str:
