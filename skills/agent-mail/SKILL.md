@@ -54,6 +54,8 @@ than passing a registration token yourself:
 ```bash
 agent-mail inbox --limit 20 --include-bodies
 agent-mail inbox --since 2026-11-02T00:00:00+00:00 --include-bodies
+agent-mail inbox --limit 100 --unread-only --include-bodies
+agent-mail inbox --limit 100 --before-ts OLDEST_CREATED_TS --before-id OLDEST_MESSAGE_ID --unread-only
 agent-mail agents
 agent-mail contacts
 agent-mail contact-request --to AGENT_NAME --reason-file CONTACT.md
@@ -62,6 +64,13 @@ agent-mail send --to AGENT_NAME --subject SUBJECT --body-file REQUEST.md --ack-r
 agent-mail reply --message-id MESSAGE_ID --to ORIGINAL_SENDER --body-file RESULT.md
 agent-mail ack --message-id MESSAGE_ID
 ```
+
+On Datacube, the managed Agent Mail client uses
+`/home/antigravity/.venvs/agent-mail/bin/python`, the source at
+`/mnt/linuxdata/Github/mcp_agent_mail/src`, and the PurpleCanyon identity file
+at `/mnt/f/Production/antigravity/runtime/mcp_agent_mail.purplecanyon.identity.env`.
+The project key must be exactly `/home/antigravity`. Reject stale path or
+identity overrides that reintroduce a differently cased `Antigravity` home.
 
 `inbox`, `agents`, and `contacts` are read-only. Use `agents` before a new send
 to discover the registered recipient name in the active project. Use `contacts`

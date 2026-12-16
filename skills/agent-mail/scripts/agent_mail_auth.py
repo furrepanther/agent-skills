@@ -32,10 +32,13 @@ _IDENTITY_FIELDS = {
 _SECRET_FIELD_MARKERS = ("token", "secret", "authorization", "password", "credential")
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _DEFAULT_DATACUBE_IDENTITY = Path(
-    "/mnt/f/Production/antigravity/runtime/mcp_agent_mail.codex.identity.env"
+    "/mnt/f/Production/antigravity/runtime/mcp_agent_mail.purplecanyon.identity.env"
 )
 _CANONICAL_PROJECT_KEY = "/home/antigravity"
-_CANONICAL_AGENT_BY_HOST = {"datacube": "PurpleCanyon", "primus": "RoseStone"}
+_CANONICAL_AGENT_BY_HOST = {
+    "datacube": "PurpleCanyon",
+    "primus": "RoseStone",
+}
 
 
 class AgentMailAuthError(RuntimeError):
@@ -48,45 +51,38 @@ def _identity_path() -> Path:
     if host.startswith("datacube"):
         if configured and Path(configured).resolve(strict=False) != _DEFAULT_DATACUBE_IDENTITY.resolve(strict=False):
             raise AgentMailAuthError(
-                "Datacube Agent Mail requires the canonical Codex identity file; refusing an alternate identity path"
+                "Datacube Agent Mail requires the canonical PurpleCanyon identity file; refusing an alternate identity path"
             )
         return _DEFAULT_DATACUBE_IDENTITY
     if configured:
-        return Path(configured)
+        path = Path(configured)
+        if any(part.casefold() == "antigravity" and part != "antigravity" for part in path.parts):
+            raise AgentMailAuthError("Agent Mail identity path uses a noncanonical Antigravity directory")
+        return path
     raise AgentMailAuthError("managed Agent Mail identity path is not configured for this host")
 
 
-def _canonical_active_project_key(host_name: str | None = None) -> str | None:
-    """Return the exact project key required for each managed host."""
+def _validate_host_identity(identity: dict[str, str], host_name: str | None = None) -> None:
     host = (host_name or socket.gethostname()).split(".", 1)[0].lower()
-    if host.startswith(("datacube", "primus")):
-        return _CANONICAL_PROJECT_KEY
-    configured = os.environ.get("ANTIGRAVITY_AGENT_MAIL_PROJECT_KEY", "").strip()
-    return configured or None
-
-
-def _validate_active_project(identity: dict[str, str], host_name: str | None = None) -> None:
-    host = (host_name or socket.gethostname()).split(".", 1)[0].lower()
-    expected_project = _canonical_active_project_key(host)
-    if expected_project is not None:
-        actual_project = identity.get("AGENT_MAIL_PROJECT", "").strip()
-        if actual_project != expected_project:
-            raise AgentMailAuthError(
-                f"managed Agent Mail project mismatch: expected {expected_project!r}, "
-                f"configured {actual_project!r}"
-            )
-
     expected_agent = next(
         (agent for host_prefix, agent in _CANONICAL_AGENT_BY_HOST.items() if host.startswith(host_prefix)),
         None,
     )
-    if expected_agent is not None:
-        actual_agent = identity.get("AGENT_MAIL_AGENT", "").strip()
-        if actual_agent != expected_agent:
-            raise AgentMailAuthError(
-                f"managed Agent Mail sender mismatch: expected {expected_agent!r}, "
-                f"configured {actual_agent!r}"
-            )
+    if expected_agent is None:
+        return
+    actual_project = identity.get("AGENT_MAIL_PROJECT", "").strip()
+    if actual_project != _CANONICAL_PROJECT_KEY:
+        raise AgentMailAuthError(
+            f"managed Agent Mail project mismatch: expected {_CANONICAL_PROJECT_KEY!r}, "
+            f"configured {actual_project!r}"
+        )
+    actual_agent = identity.get("AGENT_MAIL_AGENT", "").strip()
+    if actual_agent != expected_agent:
+        raise AgentMailAuthError(
+            f"managed Agent Mail sender mismatch: expected {expected_agent!r}, "
+            f"configured {actual_agent!r}"
+        )
+
 
 def _parse_identity_value(raw: str) -> str:
     try:
@@ -367,6 +363,9 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     inbox.add_argument("--include-bodies", action="store_true")
     inbox.add_argument("--max-body-chars", type=_positive_int, default=2400)
     inbox.add_argument("--since", dest="since_ts", metavar="ISO_8601")
+    inbox.add_argument("--before-ts", metavar="ISO_8601")
+    inbox.add_argument("--before-id", type=_positive_int)
+    inbox.add_argument("--unread-only", action="store_true")
 
     subparsers.add_parser("agents", help="List agents registered in the active project")
     subparsers.add_parser("contacts", help="List the caller's outbound contact approvals")
@@ -405,14 +404,17 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     ack = subparsers.add_parser("ack", help="Acknowledge a handled Agent Mail message")
     ack.add_argument("--message-id", type=_positive_int, required=True)
 
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.operation == "inbox" and bool(args.before_ts) != bool(args.before_id):
+        parser.error("--before-ts and --before-id must be supplied together for keyset pagination")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv or sys.argv[1:])
     try:
         identity = _load_identity(_identity_path())
-        _validate_active_project(identity)
+        _validate_host_identity(identity)
         common = {
             "project_key": identity["AGENT_MAIL_PROJECT"],
             "agent_name": identity["AGENT_MAIL_AGENT"],
@@ -427,7 +429,13 @@ def main(argv: list[str] | None = None) -> int:
                     "limit": min(args.limit, 100),
                     "urgent_only": bool(args.urgent_only),
                     "include_bodies": bool(args.include_bodies),
+                    "unread_only": bool(args.unread_only),
                     **({"since_ts": args.since_ts} if args.since_ts else {}),
+                    **(
+                        {"before_ts": args.before_ts, "before_id": args.before_id}
+                        if args.before_ts and args.before_id
+                        else {}
+                    ),
                 },
             )
             if args.include_bodies:

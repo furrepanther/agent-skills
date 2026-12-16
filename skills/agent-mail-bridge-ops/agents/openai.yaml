@@ -1,0 +1,4 @@
+interface:
+  display_name: "Agent Mail Bridge Ops"
+  short_description: "Send and poll cross-system Agent Mail reliably"
+  default_prompt: "Send this cross-system Agent Mail request using the bridge ops scripts, then report the message id and thread id."
