@@ -42,6 +42,36 @@ def _pointer(memory_id: str, *, created: bool = True) -> dict:
 
 
 def main() -> int:
+    saved_operation_timeout = os.environ.get("ANTIGRAVITY_MEM0_CUD_OP_TIMEOUT_S")
+    saved_delete_timeout = os.environ.get("ANTIGRAVITY_MEMORY_DELETE_HTTP_TIMEOUT_S")
+    try:
+        os.environ["ANTIGRAVITY_MEM0_CUD_OP_TIMEOUT_S"] = "240"
+        os.environ.pop("ANTIGRAVITY_MEMORY_DELETE_HTTP_TIMEOUT_S", None)
+        assert gate.resolve_memory_delete_http_timeout_s() == 270
+        os.environ["ANTIGRAVITY_MEMORY_DELETE_HTTP_TIMEOUT_S"] = "240"
+        try:
+            gate.resolve_memory_delete_http_timeout_s()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("delete HTTP timeout at or below the operation timeout was accepted")
+        os.environ["ANTIGRAVITY_MEMORY_DELETE_HTTP_TIMEOUT_S"] = "inf"
+        try:
+            gate.resolve_memory_delete_http_timeout_s()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("non-finite delete HTTP timeout was accepted")
+    finally:
+        if saved_operation_timeout is None:
+            os.environ.pop("ANTIGRAVITY_MEM0_CUD_OP_TIMEOUT_S", None)
+        else:
+            os.environ["ANTIGRAVITY_MEM0_CUD_OP_TIMEOUT_S"] = saved_operation_timeout
+        if saved_delete_timeout is None:
+            os.environ.pop("ANTIGRAVITY_MEMORY_DELETE_HTTP_TIMEOUT_S", None)
+        else:
+            os.environ["ANTIGRAVITY_MEMORY_DELETE_HTTP_TIMEOUT_S"] = saved_delete_timeout
+
     # The gate's shared local lock is held for the entire temporary pointer
     # lifetime and is owner-only, no-follow, and a regular file.
     fd, lock_path = gate.acquire_temporary_evidence_run_lock()
@@ -57,16 +87,21 @@ def main() -> int:
     deleted_calls = []
     old_verify = gate.verify_temporary_evidence_pointer
     old_purge = gate.purge_temporary_evidence_pointers
+    old_purge_verified = gate._purge_verified_temporary_evidence_refs
     try:
         gate.verify_temporary_evidence_pointer = lambda _pointer: None
-        gate.purge_temporary_evidence_pointers = lambda pointers, **kwargs: (
-            deleted_calls.append((pointers, kwargs)) or [pointer["memory_id"]]
+        gate._purge_verified_temporary_evidence_refs = lambda references, *, max_records: (
+            deleted_calls.append((references, max_records)) or {
+                "deleted_memory_ids": [reference["memory_id"] for reference in references],
+                "already_absent_memory_ids": [],
+                "confirmed_absent_after_ambiguous_delete": [],
+            }
         )
         receipt_path = Path(f"/tmp/rtg-cleanup-success-{os.getpid()}.json")
         receipt = gate.finalize_temporary_evidence_cleanup(pointer, receipt_path)
     finally:
         gate.verify_temporary_evidence_pointer = old_verify
-        gate.purge_temporary_evidence_pointers = old_purge
+        gate._purge_verified_temporary_evidence_refs = old_purge_verified
     assert receipt["status"] == "pass"
     assert receipt["active_pointer_check"] == "pass"
     assert receipt["post_delete_check"] == "pass"
@@ -77,7 +112,7 @@ def main() -> int:
         json.dumps({k: v for k, v in receipt.items() if k != "receipt_sha256_full"},
                    ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    assert deleted_calls and deleted_calls[0][1]["max_records"] == gate.MAX_TEMP_EVIDENCE_CHUNKS + 1
+    assert deleted_calls and deleted_calls[0][1] == gate.MAX_TEMP_EVIDENCE_CHUNKS + 1
     assert json.loads(receipt_path.read_text())["receipt_sha256_full"] == receipt["receipt_sha256_full"]
 
     # A pointer reconciled from an earlier transaction is retained rather than
@@ -94,6 +129,7 @@ def main() -> int:
         gate.purge_temporary_evidence_pointers = old_purge
     assert reused_receipt["status"] == "failed"
     assert "predates this run" in reused_receipt["error"]
+    assert reused_receipt["active_review_references_released"] is True
 
     # On exceptional exit the atexit hook records the failure but does not
     # delete a pointer while reviewer-reference release is unproven.
@@ -111,7 +147,164 @@ def main() -> int:
         gate.purge_temporary_evidence_pointers = old_purge
     abandoned_receipt = json.loads(abandoned_path.read_text())
     assert abandoned_receipt["status"] == "failed"
+    assert abandoned_receipt["active_review_references_released"] is False
     assert "did not prove reviewer references were released" in abandoned_receipt["error"]
+
+    # A manifest remains cleanable after an earlier timed-out delete removed a
+    # child. Proven absence is recorded separately; only still-present records
+    # are sent to the delete endpoint.
+    chunked_pointer = _pointer("cleanup-parent")
+    chunked_pointer["storage_format"] = gate.TEMP_EVIDENCE_CHUNK_MANIFEST_SCHEMA
+    chunked_pointer["chunk_count"] = 2
+    verified_refs = [
+        {"memory_id": "cleanup-child-already-absent", "entry_id": "cleanup-child-already-absent", "_already_absent": True},
+        {"memory_id": "cleanup-child-present", "entry_id": "cleanup-child-present", "_already_absent": False},
+    ]
+    deleted_ids = []
+    saved_pointer_record = gate._verified_temporary_evidence_pointer_record
+    saved_read_manifest = gate._read_chunk_manifest
+    saved_delete = gate._delete_temporary_evidence_record
+    try:
+        gate._verified_temporary_evidence_pointer_record = lambda _pointer: ({}, {}, "b" * 64)
+        gate._read_chunk_manifest = lambda *args, **kwargs: ("", verified_refs)
+        gate._delete_temporary_evidence_record = lambda *, memory_id, entry_id, reason: deleted_ids.append(memory_id)
+        purge_result = gate.purge_temporary_evidence_pointers([chunked_pointer])
+    finally:
+        gate._verified_temporary_evidence_pointer_record = saved_pointer_record
+        gate._read_chunk_manifest = saved_read_manifest
+        gate._delete_temporary_evidence_record = saved_delete
+    assert deleted_ids == ["cleanup-child-present", "cleanup-parent"]
+    assert purge_result["deleted_memory_ids"] == deleted_ids
+    assert purge_result["already_absent_memory_ids"] == ["cleanup-child-already-absent"]
+
+    # If a delete response fails but both read planes prove absence, preserve
+    # the result as an ambiguous-response absence instead of retrying a write.
+    ambiguous_pointer = _pointer("cleanup-ambiguous")
+    saved_verify = gate.verify_temporary_evidence_pointer
+    saved_assert_absent = gate._assert_temporary_evidence_record_absent
+    try:
+        gate.verify_temporary_evidence_pointer = lambda _pointer: None
+        gate._delete_temporary_evidence_record = lambda **_kwargs: (_ for _ in ()).throw(
+            TimeoutError("simulated client timeout")
+        )
+        gate._assert_temporary_evidence_record_absent = lambda *_args: None
+        ambiguous_result = gate.purge_temporary_evidence_pointers([ambiguous_pointer])
+    finally:
+        gate.verify_temporary_evidence_pointer = saved_verify
+        gate._delete_temporary_evidence_record = saved_delete
+        gate._assert_temporary_evidence_record_absent = saved_assert_absent
+    assert ambiguous_result["deleted_memory_ids"] == []
+    assert ambiguous_result["confirmed_absent_after_ambiguous_delete"] == ["cleanup-ambiguous"]
+
+    # The cleanup request must not inherit the short general API timeout.
+    saved_api_json = gate._memory_api_json
+    saved_assert_absent = gate._assert_temporary_evidence_record_absent
+    timeout_seen = []
+    try:
+        gate._memory_api_json = lambda path, payload, *, timeout=None: (
+            timeout_seen.append((path, timeout))
+            or {"result": {"found": True, "deleted": True}}
+        )
+        gate._assert_temporary_evidence_record_absent = lambda *_args: None
+        gate._delete_temporary_evidence_record(
+            memory_id="cleanup-timeout", entry_id="cleanup-timeout", reason="test"
+        )
+    finally:
+        gate._memory_api_json = saved_api_json
+        gate._assert_temporary_evidence_record_absent = saved_assert_absent
+    assert timeout_seen == [("/memory/delete", gate.MEMORY_DELETE_HTTP_TIMEOUT_S)]
+
+    # The shared request helper must pass its explicit timeout to urllib.
+    class _Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return b'{"ok":true}'
+
+    saved_urlopen = gate.urllib.request.urlopen
+    urllib_timeout_seen = []
+    try:
+        gate.urllib.request.urlopen = lambda request, *, timeout: (
+            urllib_timeout_seen.append(timeout) or _Response()
+        )
+        assert gate._memory_api_json("/health", {}, timeout=7.5) == {"ok": True}
+    finally:
+        gate.urllib.request.urlopen = saved_urlopen
+    assert urllib_timeout_seen == [7.5]
+
+    # An unresolved delete outcome stops the sequence before another record is
+    # mutated; a caller must resume only after exact state is readable.
+    unresolved_pointer = _pointer("cleanup-unresolved-parent")
+    unresolved_pointer["storage_format"] = gate.TEMP_EVIDENCE_CHUNK_MANIFEST_SCHEMA
+    unresolved_refs = [
+        {"memory_id": "cleanup-unresolved-child", "entry_id": "cleanup-unresolved-child", "_already_absent": False},
+    ]
+    unresolved_calls = []
+    saved_pointer_record = gate._verified_temporary_evidence_pointer_record
+    saved_read_manifest = gate._read_chunk_manifest
+    saved_delete = gate._delete_temporary_evidence_record
+    saved_assert_absent = gate._assert_temporary_evidence_record_absent
+    try:
+        gate._verified_temporary_evidence_pointer_record = lambda _pointer: ({}, {}, "b" * 64)
+        gate._read_chunk_manifest = lambda *args, **kwargs: ("", unresolved_refs)
+        gate._delete_temporary_evidence_record = lambda *, memory_id, entry_id, reason: (
+            unresolved_calls.append(memory_id)
+            or (_ for _ in ()).throw(TimeoutError("simulated unresolved timeout"))
+        )
+        gate._assert_temporary_evidence_record_absent = lambda *_args: (_ for _ in ()).throw(
+            RuntimeError("exact state is not available")
+        )
+        try:
+            gate.purge_temporary_evidence_pointers([unresolved_pointer])
+        except RuntimeError as exc:
+            assert "outcome is unresolved" in str(exc)
+        else:
+            raise AssertionError("uncertain delete outcome did not stop cleanup")
+    finally:
+        gate._verified_temporary_evidence_pointer_record = saved_pointer_record
+        gate._read_chunk_manifest = saved_read_manifest
+        gate._delete_temporary_evidence_record = saved_delete
+        gate._assert_temporary_evidence_record_absent = saved_assert_absent
+    assert unresolved_calls == ["cleanup-unresolved-child"]
+
+    # A cleanup attempt with unresolved exact state remains retryable in the
+    # same run. It reconciles the pointer and manifest again before retrying.
+    retry_pointer = _pointer("cleanup-retry")
+    retry_path = Path(f"/tmp/rtg-cleanup-retry-{os.getpid()}.json")
+    retry_calls = []
+    saved_verify_pointer = gate.verify_temporary_evidence_pointer
+    saved_purge_verified = gate._purge_verified_temporary_evidence_refs
+    saved_assert_absent = gate._assert_temporary_evidence_record_absent
+    try:
+        gate.verify_temporary_evidence_pointer = lambda _pointer: None
+        gate._assert_temporary_evidence_record_absent = lambda *_args: (_ for _ in ()).throw(
+            RuntimeError("record remains present")
+        )
+
+        def _retry_cleanup(references, *, max_records):
+            retry_calls.append([reference["memory_id"] for reference in references])
+            if len(retry_calls) == 1:
+                raise RuntimeError("transient delete failure")
+            return {
+                "deleted_memory_ids": [reference["memory_id"] for reference in references],
+                "already_absent_memory_ids": [],
+                "confirmed_absent_after_ambiguous_delete": [],
+            }
+
+        gate._purge_verified_temporary_evidence_refs = _retry_cleanup
+        first_retry_receipt = gate.finalize_temporary_evidence_cleanup(retry_pointer, retry_path)
+        second_retry_receipt = gate.finalize_temporary_evidence_cleanup(retry_pointer, retry_path)
+    finally:
+        gate.verify_temporary_evidence_pointer = saved_verify_pointer
+        gate._purge_verified_temporary_evidence_refs = saved_purge_verified
+        gate._assert_temporary_evidence_record_absent = saved_assert_absent
+    assert first_retry_receipt["status"] == "failed"
+    assert second_retry_receipt["status"] == "pass"
+    assert retry_calls == [["cleanup-retry"], ["cleanup-retry"]]
 
     partial = {
         "memory_id": "partial-child",
@@ -170,10 +363,15 @@ def main() -> int:
     assert decision == "insufficient_evidence"
     assert any("cleanup" in reason for reason in reasons)
 
-    for path in (receipt_path, Path(f"/tmp/rtg-cleanup-reused-{os.getpid()}.json"), abandoned_path):
+    for path in (
+        receipt_path,
+        Path(f"/tmp/rtg-cleanup-reused-{os.getpid()}.json"),
+        abandoned_path,
+        retry_path,
+    ):
         path.unlink(missing_ok=True)
 
-    print("temporary-evidence-cleanup: pass (exact deletion, partial-write cleanup, reuse protection, exceptional exit, decision gate)")
+    print("temporary-evidence-cleanup: pass (operation-aware timeout, resumable exact deletion, truthful receipts, partial-write cleanup, reuse protection, exceptional exit, decision gate)")
     return 0
 
 

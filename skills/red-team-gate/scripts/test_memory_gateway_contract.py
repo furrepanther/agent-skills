@@ -271,12 +271,15 @@ def test_timeout_settlement_uses_advertised_async_status_tool(monkeypatch):
 
 def test_temporary_cleanup_uses_supported_api_and_verifies_both_read_planes(monkeypatch):
     calls = []
+    delete_timeouts = []
 
-    def api_call(path, payload):
+    def api_call(path, payload, *, timeout=None):
         calls.append(("rest", path, payload))
         if path == "/memory/delete":
+            delete_timeouts.append(timeout)
             return {"status": "ok", "found": True, "deleted": True}
         if path == "/search":
+            assert timeout is None
             return {"results": [], "total": 0}
         pytest.fail(f"unexpected Memory Fabric API path: {path}")
 
@@ -299,13 +302,16 @@ def test_temporary_cleanup_uses_supported_api_and_verifies_both_read_planes(monk
         ("rest", "/search"),
         ("mcp", "memory_retrieve"),
     ]
+    assert delete_timeouts == [gate.MEMORY_DELETE_HTTP_TIMEOUT_S]
 
 
 def test_temporary_cleanup_fails_if_mcp_exact_read_still_finds_record(monkeypatch):
-    def api_call(path, _payload):
+    def api_call(path, _payload, *, timeout=None):
         if path == "/memory/delete":
+            assert timeout == gate.MEMORY_DELETE_HTTP_TIMEOUT_S
             return {"status": "ok", "found": True, "deleted": True}
         if path == "/search":
+            assert timeout is None
             return {"results": [], "total": 0}
         pytest.fail(f"unexpected Memory Fabric API path: {path}")
 

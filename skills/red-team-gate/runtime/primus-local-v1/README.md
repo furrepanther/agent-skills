@@ -56,6 +56,15 @@ and it does not promote or modify that unfinished research project.
   `ANTIGRAVITY_MEMORY_API_URL`/`PRIMUS_MEMORY_API_URL` when supplied, otherwise
   `http://127.0.0.1:8001`; remote URLs and retired `18000`/`18001` defaults are
   rejected.
+- Temporary-evidence deletion is synchronous and can wait on Mem0/Chroma CUD
+  work. Its HTTP timeout is derived from
+  `ANTIGRAVITY_MEM0_CUD_OP_TIMEOUT_S` plus 30 seconds (default 150 seconds);
+  an explicit `ANTIGRAVITY_MEMORY_DELETE_HTTP_TIMEOUT_S` must exceed that
+  operation timeout. A client timeout does not cancel a server-side delete.
+  Before any retry, reconcile every exact child and the manifest through both
+  REST and Common MCP. Cleanup resumes from the verified manifest, skips only
+  records proven absent, and records an ambiguous delete response separately
+  from a confirmed deletion. Uncertain state stops further writes.
 - Targeted repair may rebuild an affected lane from the authoritative packet,
   but it may not weaken a finding or retry an unchanged packet.
 - Temporary generated configuration and review material belongs under `/tmp`;

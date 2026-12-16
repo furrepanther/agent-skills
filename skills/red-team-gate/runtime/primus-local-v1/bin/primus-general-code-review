@@ -26,6 +26,7 @@ from source_page_contract import (
 )
 import hashlib
 import json
+import math
 import os
 import re
 import socket
@@ -129,6 +130,44 @@ def resolve_memory_api_url() -> str:
 
 MEMORY_API_URL = resolve_memory_api_url()
 MEMORY_API_TIMEOUT_S = 10.0
+MEM0_CUD_OP_TIMEOUT_DEFAULT_S = 120.0
+MEMORY_DELETE_HTTP_TIMEOUT_HEADROOM_S = 30.0
+
+
+def resolve_memory_delete_http_timeout_s() -> float:
+    """Wait beyond the synchronous Mem0/Chroma delete operation before reconciling."""
+    raw_operation_timeout = os.getenv(
+        "ANTIGRAVITY_MEM0_CUD_OP_TIMEOUT_S",
+        str(MEM0_CUD_OP_TIMEOUT_DEFAULT_S),
+    ).strip() or str(MEM0_CUD_OP_TIMEOUT_DEFAULT_S)
+    try:
+        operation_timeout = float(raw_operation_timeout)
+    except ValueError as exc:
+        raise ValueError("ANTIGRAVITY_MEM0_CUD_OP_TIMEOUT_S must be a positive number") from exc
+    if not math.isfinite(operation_timeout) or operation_timeout <= 0:
+        raise ValueError("ANTIGRAVITY_MEM0_CUD_OP_TIMEOUT_S must be a positive number")
+
+    raw_http_timeout = os.getenv("ANTIGRAVITY_MEMORY_DELETE_HTTP_TIMEOUT_S", "").strip()
+    if raw_http_timeout:
+        try:
+            http_timeout = float(raw_http_timeout)
+        except ValueError as exc:
+            raise ValueError(
+                "ANTIGRAVITY_MEMORY_DELETE_HTTP_TIMEOUT_S must be a positive number"
+            ) from exc
+    else:
+        http_timeout = max(
+            MEMORY_API_TIMEOUT_S,
+            operation_timeout + MEMORY_DELETE_HTTP_TIMEOUT_HEADROOM_S,
+        )
+    if not math.isfinite(http_timeout) or http_timeout <= operation_timeout:
+        raise ValueError(
+            "ANTIGRAVITY_MEMORY_DELETE_HTTP_TIMEOUT_S must exceed the Mem0 CUD operation timeout"
+        )
+    return http_timeout
+
+
+MEMORY_DELETE_HTTP_TIMEOUT_S = resolve_memory_delete_http_timeout_s()
 TEMP_EVIDENCE_RETENTION_DAYS = 7
 # Allows independently-started writers to converge on the first valid expiry
 # without accepting a materially extended retention period.
@@ -2603,7 +2642,15 @@ def entry_primary_text_key(entry: dict[str, Any]) -> str | None:
     return None
 
 
-def _memory_api_json(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+def _memory_api_json(
+    path: str,
+    payload: dict[str, Any],
+    *,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    request_timeout = MEMORY_API_TIMEOUT_S if timeout is None else float(timeout)
+    if not math.isfinite(request_timeout) or request_timeout <= 0:
+        raise ValueError("Memory Fabric request timeout must be a positive number")
     request = urllib.request.Request(
         MEMORY_API_URL + path,
         data=json.dumps(payload, ensure_ascii=True).encode("utf-8"),
@@ -2611,7 +2658,7 @@ def _memory_api_json(path: str, payload: dict[str, Any]) -> dict[str, Any]:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=MEMORY_API_TIMEOUT_S) as response:
+        with urllib.request.urlopen(request, timeout=request_timeout) as response:
             decoded = json.loads(response.read().decode("utf-8"))
     except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"Memory Fabric {path} failed: {type(exc).__name__}: {exc}") from exc
@@ -2864,9 +2911,13 @@ def _verify_optional_temporary_metadata(
 
 
 def _read_chunk_manifest(
-    pointer: dict[str, Any], record: dict[str, Any], metadata: dict[str, Any]
+    pointer: dict[str, Any],
+    record: dict[str, Any],
+    metadata: dict[str, Any],
+    *,
+    allow_missing_children: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Verify every referenced child before returning exact reassembled text."""
+    """Verify the manifest and children, optionally proving missing children absent."""
     memory_id = str(pointer.get("memory_id") or "").strip()
     manifest_content = _memory_record_content(record, memory_id=memory_id)
     expected_manifest_sha256 = str(pointer.get("manifest_content_sha256") or "").strip()
@@ -2950,7 +3001,25 @@ def _read_chunk_manifest(
             or not isinstance(expected_utf8_bytes, int)
         ):
             raise RuntimeError(f"temporary evidence manifest {memory_id} has invalid chunk {expected_index}")
-        child_record = _memory_exact_result(child_memory_id, lookup_query=child_entry_id)
+        try:
+            child_record = _memory_exact_result(child_memory_id, lookup_query=child_entry_id)
+        except RuntimeError as lookup_error:
+            if not allow_missing_children:
+                raise
+            try:
+                _assert_temporary_evidence_record_absent(child_memory_id, child_entry_id)
+            except Exception as absence_error:
+                raise RuntimeError(
+                    f"temporary evidence chunk {child_memory_id} is neither verifiably present nor absent"
+                ) from absence_error
+            normalized_refs.append({
+                **reference,
+                "memory_id": child_memory_id,
+                "entry_id": child_entry_id,
+                "_already_absent": True,
+                "_lookup_error": f"{type(lookup_error).__name__}: {lookup_error}",
+            })
+            continue
         child_metadata = child_record.get("metadata")
         if not isinstance(child_metadata, dict):
             child_metadata = {}
@@ -3023,10 +3092,16 @@ def _read_chunk_manifest(
         ):
             raise RuntimeError(f"temporary evidence chunk {child_memory_id} content digest mismatch")
         parts.append(child_content)
-        normalized_refs.append({"memory_id": child_memory_id, "entry_id": child_entry_id})
+        normalized_refs.append({
+            **reference,
+            "memory_id": child_memory_id,
+            "entry_id": child_entry_id,
+            "_already_absent": False,
+        })
     content = "".join(parts)
-    if _text_sha256(content) != str(pointer.get("content_sha256") or ""):
-        raise RuntimeError(f"temporary evidence manifest {memory_id} reassembly digest mismatch")
+    if not allow_missing_children or all(not ref.get("_already_absent") for ref in normalized_refs):
+        if _text_sha256(content) != str(pointer.get("content_sha256") or ""):
+            raise RuntimeError(f"temporary evidence manifest {memory_id} reassembly digest mismatch")
     return content, normalized_refs
 
 
@@ -4557,7 +4632,9 @@ def _verified_temporary_evidence_pointer_record(
     return record, metadata, source_packet_sha256
 
 
-def _chunked_temporary_evidence_child_refs(pointer: dict[str, Any]) -> list[dict[str, Any]]:
+def _chunked_temporary_evidence_child_refs(
+    pointer: dict[str, Any], *, allow_missing_children: bool = False
+) -> list[dict[str, Any]]:
     """Return verified child identities for an exact bounded cleanup operation."""
     record, metadata, _ = _verified_temporary_evidence_pointer_record(pointer)
     storage_format = str(pointer.get("storage_format") or metadata.get("storage_format") or "")
@@ -4569,7 +4646,9 @@ def _chunked_temporary_evidence_child_refs(pointer: dict[str, Any]) -> list[dict
         metadata and metadata.get("storage_format") not in (None, storage_format)
     ):
         raise RuntimeError("temporary evidence manifest storage format mismatch")
-    _, child_refs = _read_chunk_manifest(pointer, record, metadata)
+    _, child_refs = _read_chunk_manifest(
+        pointer, record, metadata, allow_missing_children=allow_missing_children
+    )
     return child_refs
 
 
@@ -4769,6 +4848,7 @@ def _delete_temporary_evidence_record(
             "reason": reason,
             "origin_tool": "primus-general-code-review",
         },
+        timeout=MEMORY_DELETE_HTTP_TIMEOUT_S,
     )
     result = response.get("result") if isinstance(response.get("result"), dict) else response
     if result.get("deleted") is not True or result.get("found") is not True:
@@ -4784,47 +4864,92 @@ def purge_temporary_evidence_pointers(
     pointers: list[dict[str, Any]],
     *,
     max_records: int = MAX_TEMP_EVIDENCE_CHUNKS + 1,
-) -> list[str]:
+) -> dict[str, list[str]]:
     """Delete only verified exact records, including manifest children, under a cap."""
     if len(pointers) > max_records:
         raise ValueError(f"bounded Memory Fabric cleanup refused {len(pointers)} records > {max_records}")
-    records: list[dict[str, str]] = []
-    seen_memory_ids: set[str] = set()
+    references: list[dict[str, Any]] = []
     for pointer in pointers:
         if not isinstance(pointer, dict) or pointer.get("canonical") is True:
             raise ValueError("bounded Memory Fabric cleanup requires non-canonical pointer objects")
         memory_id = str(pointer.get("memory_id") or "").strip()
         if not memory_id or pointer.get("record_kind") != "temporary_review_evidence":
             raise ValueError("bounded Memory Fabric cleanup requires an exact temporary evidence memory_id")
-        verify_temporary_evidence_pointer(pointer)
-        child_refs = (
-            _chunked_temporary_evidence_child_refs(pointer)
-            if pointer.get("storage_format")
-            else []
-        )
-        for reference in [*child_refs, {"memory_id": memory_id, "entry_id": pointer.get("entry_id") or memory_id}]:
-            candidate_memory_id = str(reference.get("memory_id") or "").strip()
-            candidate_entry_id = str(reference.get("entry_id") or candidate_memory_id).strip()
-            if not candidate_memory_id or not candidate_entry_id:
-                raise RuntimeError("temporary evidence cleanup found an incomplete exact record reference")
-            if candidate_memory_id in seen_memory_ids:
-                raise RuntimeError(f"temporary evidence cleanup found duplicate record {candidate_memory_id}")
-            seen_memory_ids.add(candidate_memory_id)
-            records.append({"memory_id": candidate_memory_id, "entry_id": candidate_entry_id})
-    if len(records) > max_records:
-        raise ValueError(f"bounded Memory Fabric cleanup refused {len(records)} exact records > {max_records}")
+        if pointer.get("storage_format"):
+            # The manifest is still authoritative when an earlier timed-out
+            # delete removed one or more children. Revalidate its exact root,
+            # then accept a child only when it is either fully verified or
+            # proven absent through both read planes.
+            root_record, root_metadata, _ = _verified_temporary_evidence_pointer_record(pointer)
+            storage_format = str(pointer.get("storage_format") or root_metadata.get("storage_format") or "")
+            if storage_format != TEMP_EVIDENCE_CHUNK_MANIFEST_SCHEMA:
+                raise RuntimeError(f"temporary evidence pointer has unsupported storage format {storage_format!r}")
+            if pointer.get("storage_format") != storage_format or (
+                root_metadata and root_metadata.get("storage_format") not in (None, storage_format)
+            ):
+                raise RuntimeError("temporary evidence manifest storage format mismatch")
+            _, child_refs = _read_chunk_manifest(
+                pointer, root_record, root_metadata, allow_missing_children=True
+            )
+        else:
+            verify_temporary_evidence_pointer(pointer)
+            child_refs = []
+        references.extend(child_refs)
+        references.append({"memory_id": memory_id, "entry_id": pointer.get("entry_id") or memory_id})
+    return _purge_verified_temporary_evidence_refs(references, max_records=max_records)
+
+
+def _purge_verified_temporary_evidence_refs(
+    references: list[dict[str, Any]], *, max_records: int
+) -> dict[str, list[str]]:
+    """Delete a previously verified exact manifest tree; never accept caller IDs as proof."""
+    if not isinstance(references, list) or len(references) > max_records:
+        raise ValueError(f"bounded Memory Fabric cleanup refused {len(references)} exact records > {max_records}")
+    records: list[dict[str, str]] = []
+    seen_memory_ids: set[str] = set()
+    already_absent_ids: list[str] = []
+    for reference in references:
+        if not isinstance(reference, dict):
+            raise ValueError("bounded Memory Fabric cleanup requires verified reference objects")
+        candidate_memory_id = str(reference.get("memory_id") or "").strip()
+        candidate_entry_id = str(reference.get("entry_id") or candidate_memory_id).strip()
+        if not candidate_memory_id or not candidate_entry_id:
+            raise RuntimeError("temporary evidence cleanup found an incomplete exact record reference")
+        if candidate_memory_id in seen_memory_ids:
+            raise RuntimeError(f"temporary evidence cleanup found duplicate record {candidate_memory_id}")
+        seen_memory_ids.add(candidate_memory_id)
+        if reference.get("_already_absent") is True:
+            already_absent_ids.append(candidate_memory_id)
+            continue
+        records.append({"memory_id": candidate_memory_id, "entry_id": candidate_entry_id})
 
     deleted: list[str] = []
+    absent_after_ambiguous_delete: list[str] = []
     for reference in records:
         memory_id = reference["memory_id"]
         entry_id = reference["entry_id"]
-        _delete_temporary_evidence_record(
-            memory_id=memory_id,
-            entry_id=entry_id,
-            reason="temporary review evidence no longer needed",
-        )
+        try:
+            _delete_temporary_evidence_record(
+                memory_id=memory_id,
+                entry_id=entry_id,
+                reason="temporary review evidence no longer needed",
+            )
+        except Exception as delete_error:
+            try:
+                _assert_temporary_evidence_record_absent(memory_id, entry_id)
+            except Exception as state_error:
+                raise RuntimeError(
+                    f"temporary evidence delete outcome is unresolved for {memory_id}; "
+                    "the cleanup must be resumed after exact state reconciliation"
+                ) from state_error
+            absent_after_ambiguous_delete.append(memory_id)
+            continue
         deleted.append(memory_id)
-    return deleted
+    return {
+        "deleted_memory_ids": deleted,
+        "already_absent_memory_ids": already_absent_ids,
+        "confirmed_absent_after_ambiguous_delete": absent_after_ambiguous_delete,
+    }
 
 
 def purge_partial_temporary_evidence(
@@ -4967,12 +5092,14 @@ def _finalize_registered_temporary_evidence_cleanup(memory_id: str) -> dict[str,
             raise RuntimeError(
                 "exact pointer predates this run; retained to avoid deleting evidence another active run may use"
             )
-        verify_temporary_evidence_pointer(pointer)
+        if pointer.get("storage_format"):
+            child_refs = _chunked_temporary_evidence_child_refs(
+                pointer, allow_missing_children=True
+            )
+        else:
+            verify_temporary_evidence_pointer(pointer)
+            child_refs = []
         receipt["active_pointer_check"] = "pass"
-        child_refs = (
-            _chunked_temporary_evidence_child_refs(pointer)
-            if pointer.get("storage_format") else []
-        )
         target_ids = [str(ref.get("memory_id") or "").strip() for ref in child_refs]
         target_ids.append(memory_id)
         if any(not value for value in target_ids) or len(set(target_ids)) != len(target_ids):
@@ -4983,8 +5110,9 @@ def _finalize_registered_temporary_evidence_cleanup(memory_id: str) -> dict[str,
             )
         receipt["expected_memory_ids"] = target_ids
         try:
-            deleted = purge_temporary_evidence_pointers(
-                [pointer], max_records=receipt["record_cap"]
+            purge_result = _purge_verified_temporary_evidence_refs(
+                [*child_refs, {"memory_id": memory_id, "entry_id": pointer.get("entry_id") or memory_id}],
+                max_records=receipt["record_cap"],
             )
         except Exception as purge_error:
             confirmed_absent: list[str] = []
@@ -4998,16 +5126,26 @@ def _finalize_registered_temporary_evidence_cleanup(memory_id: str) -> dict[str,
                     confirmed_absent.append(target_id)
                 except Exception:
                     remaining_ids.append(target_id)
-            receipt["deleted_memory_ids"] = confirmed_absent
+            receipt["deleted_memory_ids"] = []
+            receipt["confirmed_absent_memory_ids"] = confirmed_absent
             receipt["remaining_memory_ids"] = remaining_ids
             receipt["recursive_tree_entry_count"] = len(remaining_ids)
-            receipt["recursive_tree_check"] = "pass" if not remaining_ids else "incomplete"
-            raise RuntimeError(
-                f"bounded cleanup failed after exact reconciliation; absent={len(confirmed_absent)} "
-                f"remaining={len(remaining_ids)}: {type(purge_error).__name__}: {purge_error}"
-            ) from purge_error
-        if set(deleted) != set(target_ids) or len(deleted) != len(target_ids):
-            raise RuntimeError("temporary evidence cleanup did not delete the exact verified manifest tree")
+            if remaining_ids:
+                receipt["recursive_tree_check"] = "incomplete"
+                raise RuntimeError(
+                    f"bounded cleanup failed after exact reconciliation; absent={len(confirmed_absent)} "
+                    f"remaining={len(remaining_ids)}: {type(purge_error).__name__}: {purge_error}"
+                ) from purge_error
+            purge_result = {
+                "deleted_memory_ids": [],
+                "already_absent_memory_ids": [],
+                "confirmed_absent_after_ambiguous_delete": confirmed_absent,
+            }
+        completed_ids = set(purge_result["deleted_memory_ids"])
+        completed_ids.update(purge_result["already_absent_memory_ids"])
+        completed_ids.update(purge_result["confirmed_absent_after_ambiguous_delete"])
+        if completed_ids != set(target_ids) or len(target_ids) != len(completed_ids):
+            raise RuntimeError("temporary evidence cleanup did not confirm absence of the exact manifest tree")
         receipt.update({
             "status": "pass",
             "active_pointer_check": "pass",
@@ -5015,7 +5153,11 @@ def _finalize_registered_temporary_evidence_cleanup(memory_id: str) -> dict[str,
             "post_delete_check": "pass",
             "recursive_tree_check": "pass",
             "recursive_tree_entry_count": 0,
-            "deleted_memory_ids": deleted,
+            "deleted_memory_ids": purge_result["deleted_memory_ids"],
+            "already_absent_memory_ids": purge_result["already_absent_memory_ids"],
+            "confirmed_absent_after_ambiguous_delete": purge_result[
+                "confirmed_absent_after_ambiguous_delete"
+            ],
             "expected_memory_ids": target_ids,
             "remaining_memory_ids": [],
             "observed_absence_paths": [
@@ -5030,12 +5172,11 @@ def _finalize_registered_temporary_evidence_cleanup(memory_id: str) -> dict[str,
             "error": f"{type(exc).__name__}: {exc}",
             "post_delete_check": "incomplete",
             "recursive_tree_check": "incomplete",
-            "active_review_references_released": False,
+            "active_review_references_released": item.get("release_confirmed") is True,
         })
     receipt["receipt_sha256_full"] = hashlib.sha256(
         json.dumps(receipt, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
-    item["completed"] = True
     item["receipt"] = receipt
     try:
         write_json(item["receipt_path"], receipt)
@@ -5047,6 +5188,10 @@ def _finalize_registered_temporary_evidence_cleanup(memory_id: str) -> dict[str,
             json.dumps(item["receipt"], ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
         LOGGER.exception("could not persist temporary evidence cleanup receipt for %s", memory_id)
+    item["completed"] = item["receipt"].get("status") == "pass" or not (
+        item.get("release_confirmed") is True
+        and pointer.get("created_by_current_run") is True
+    )
     return item["receipt"]
 
 
