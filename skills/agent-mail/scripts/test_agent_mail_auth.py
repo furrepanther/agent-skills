@@ -85,7 +85,7 @@ class AgentMailAuthTests(unittest.TestCase):
             with mock.patch.object(MODULE.socket, "gethostname", return_value="datacube"):
                 self.assertEqual(
                     MODULE._identity_path(),
-                    Path("/mnt/f/Production/antigravity/runtime/mcp_agent_mail.purplecanyon.identity.env"),
+                    Path("/home/antigravity/runtime/mcp_agent_mail.purplecanyon.identity.env"),
                 )
 
     def test_datacube_identity_path_rejects_alternate_identity_file(self) -> None:
@@ -102,7 +102,7 @@ class AgentMailAuthTests(unittest.TestCase):
                     MODULE._identity_path()
 
     def test_datacube_identity_path_accepts_only_explicit_canonical_file(self) -> None:
-        canonical = "/mnt/f/Production/antigravity/runtime/mcp_agent_mail.purplecanyon.identity.env"
+        canonical = "/home/antigravity/runtime/mcp_agent_mail.purplecanyon.identity.env"
         with mock.patch.object(MODULE.socket, "gethostname", return_value="datacube"):
             with mock.patch.dict(
                 MODULE.os.environ,
@@ -110,6 +110,17 @@ class AgentMailAuthTests(unittest.TestCase):
                 clear=True,
             ):
                 self.assertEqual(MODULE._identity_path(), Path(canonical))
+
+    def test_datacube_identity_path_rejects_case_variant_without_realpath_normalization(self) -> None:
+        noncanonical = "/home/Antigravity/runtime/mcp_agent_mail.purplecanyon.identity.env"
+        with mock.patch.object(MODULE.socket, "gethostname", return_value="datacube"):
+            with mock.patch.dict(
+                MODULE.os.environ,
+                {"ANTIGRAVITY_AGENT_MAIL_IDENTITY_ENV": noncanonical},
+                clear=True,
+            ):
+                with self.assertRaisesRegex(MODULE.AgentMailAuthError, "refusing an alternate identity path"):
+                    MODULE._identity_path()
 
     def test_noncanonical_identity_home_is_rejected(self) -> None:
         stale_home = "/home/" + chr(65) + "ntigravity/.codex/identity.env"

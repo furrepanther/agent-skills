@@ -32,7 +32,7 @@ _IDENTITY_FIELDS = {
 _SECRET_FIELD_MARKERS = ("token", "secret", "authorization", "password", "credential")
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _DEFAULT_DATACUBE_IDENTITY = Path(
-    "/mnt/f/Production/antigravity/runtime/mcp_agent_mail.purplecanyon.identity.env"
+    "/home/antigravity/runtime/mcp_agent_mail.purplecanyon.identity.env"
 )
 _CANONICAL_PROJECT_KEY = "/home/antigravity"
 _CANONICAL_AGENT_BY_HOST = {
@@ -49,7 +49,9 @@ def _identity_path() -> Path:
     configured = os.environ.get("ANTIGRAVITY_AGENT_MAIL_IDENTITY_ENV", "").strip()
     host = socket.gethostname().split(".", 1)[0].lower()
     if host.startswith("datacube"):
-        if configured and Path(configured).resolve(strict=False) != _DEFAULT_DATACUBE_IDENTITY.resolve(strict=False):
+        # Compare lexical spelling rather than realpath: mounted filesystems
+        # can resolve /home/Antigravity to the same inode as the lowercase home.
+        if configured and configured != str(_DEFAULT_DATACUBE_IDENTITY):
             raise AgentMailAuthError(
                 "Datacube Agent Mail requires the canonical PurpleCanyon identity file; refusing an alternate identity path"
             )
