@@ -49,8 +49,8 @@ def _identity_path() -> Path:
     configured = os.environ.get("ANTIGRAVITY_AGENT_MAIL_IDENTITY_ENV", "").strip()
     host = socket.gethostname().split(".", 1)[0].lower()
     if host.startswith("datacube"):
-        # Compare lexical spelling rather than realpath: mounted filesystems
-        # can resolve /home/Antigravity to the same inode as the lowercase home.
+        # Compare lexical spelling: a case-insensitive or bind-mounted path must
+        # not make a noncanonical identity location appear canonical.
         if configured and configured != str(_DEFAULT_DATACUBE_IDENTITY):
             raise AgentMailAuthError(
                 "Datacube Agent Mail requires the canonical PurpleCanyon identity file; refusing an alternate identity path"

@@ -69,7 +69,7 @@ On Datacube, the managed Agent Mail client uses
 `/home/antigravity/.venvs/agent-mail/bin/python`, the source at
 `/home/antigravity/agent-mail-runtime/mcp_agent_mail/src`, and the PurpleCanyon
 identity file at
-`/mnt/f/Production/antigravity/runtime/mcp_agent_mail.purplecanyon.identity.env`.
+`/home/antigravity/runtime/mcp_agent_mail.purplecanyon.identity.env`.
 The project key must be exactly `/home/antigravity`. Reject stale path or
 identity overrides that reintroduce a differently cased `Antigravity` home.
 
