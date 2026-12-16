@@ -14,7 +14,7 @@ class AgentMailLauncherTests(unittest.TestCase):
         source = LAUNCHER.read_text(encoding="utf-8")
         self.assertIn('canonical_home="/home/antigravity"', source)
         self.assertIn('canonical_python="$canonical_home/.venvs/agent-mail/bin/python"', source)
-        self.assertIn('canonical_source_root="$canonical_home/mcp_agent_mail/src"', source)
+        self.assertIn('canonical_source_root="$canonical_home/agent-mail-runtime/mcp_agent_mail/src"', source)
         self.assertIn(
             'if [[ "$python_bin" != "$canonical_python" || "$source_root" != "$canonical_source_root" ]]',
             source,
@@ -43,7 +43,7 @@ class AgentMailLauncherTests(unittest.TestCase):
         self.assertLess(guard_call, executable_check)
         self.assertIn('reject_noncanonical_antigravity_component "$source_root"', source)
         self.assertIn('canonical_python="$canonical_home/.venvs/agent-mail/bin/python"', source)
-        self.assertIn('canonical_source_root="$canonical_home/mcp_agent_mail/src"', source)
+        self.assertIn('canonical_source_root="$canonical_home/agent-mail-runtime/mcp_agent_mail/src"', source)
         self.assertNotIn('/home/Antigravity', source)
 
     def test_required_preflight_delegates_to_launcher_and_rejects_uppercase_override(self):

@@ -22,7 +22,7 @@ case "$host_name" in
   datacube*|primus*)
     canonical_home="/home/antigravity"
     canonical_python="$canonical_home/.venvs/agent-mail/bin/python"
-    canonical_source_root="$canonical_home/mcp_agent_mail/src"
+    canonical_source_root="$canonical_home/agent-mail-runtime/mcp_agent_mail/src"
     python_bin="${ANTIGRAVITY_AGENT_MAIL_PYTHON_BIN:-$canonical_python}"
     source_root="${MCP_AGENT_MAIL_SRC_ROOT:-$canonical_source_root}"
     ;;
