@@ -3070,7 +3070,6 @@ def _load_common_mcp_client() -> Any:
     candidates.extend(
         [
             Path("/mnt/f/Production/antigravity/lib/scripts/lib"),
-            Path("/home/Antigravity/lib/scripts/lib"),
             Path("/linuxdata/Production/antigravity/lib/scripts/lib"),
             Path("/usr/production/lib"),
         ]

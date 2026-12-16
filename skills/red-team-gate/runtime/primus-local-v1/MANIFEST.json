@@ -132,8 +132,8 @@
     },
     {
       "path": "bin/primus-general-code-review",
-      "bytes": 491508,
-      "sha256": "aa95902d026877c42973fc7acdc7141ef4a456aa5a53db7da2b79b182bcd20fe"
+      "bytes": 491453,
+      "sha256": "e4ce1185390c27d0a289d41a537f2fb44b6a1d0ba36816f74e4db2f9ca4dade9"
     },
     {
       "path": "bin/primus-grumpy-fast-checker",
@@ -247,7 +247,7 @@
     }
   ],
   "promotion": "shared-runtime-available; production promotion remains owner-authorized",
-  "bundle_hashes_refreshed_at_utc": "2026-12-16T14:19:38Z",
+  "bundle_hashes_refreshed_at_utc": "2026-12-16T14:31:37Z",
   "historical_verification": {
     "gate_result": "verification/empty-boat-v21-result.json",
     "solid_snake_review": "verification/solid-snake-local-review-v1.json",

@@ -23,3 +23,9 @@ def test_runtime_bundle_manifest_matches_staged_file_bytes():
         data = path.read_bytes()
         assert len(data) == entry["bytes"], f"{entry['path']} byte count drifted"
         assert hashlib.sha256(data).hexdigest() == entry["sha256"], f"{entry['path']} digest drifted"
+
+
+def test_runtime_common_mcp_lookup_has_no_uppercase_home_fallback():
+    wrapper = (RUNTIME_ROOT / "bin" / "primus-general-code-review").read_text(encoding="utf-8")
+    assert "/home/Antigravity/" not in wrapper
+    assert "/mnt/f/Production/antigravity/lib/scripts/lib" in wrapper
