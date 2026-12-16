@@ -35,6 +35,30 @@ def normalize(rows):
     return requirements, warnings
 
 
+def test_coerce_result_preserves_and_deduplicates_structured_residual_risks():
+    risk = {"id": "RR-1", "description": "structured risk survives normalization"}
+    packet = {
+        "ACCEPTANCE_CRITERIA": ["preserve complete review evidence"],
+        "DIFF_OR_FILES": [{"path": "src/module.py", "diff": "+return value"}],
+        "TESTS": ["T1|focused regression passed"],
+        "PROVENANCE": {"provenance_verified": True, "complete_packet": True},
+    }
+    result = {
+        "residual_risks": [risk, {"description": risk["description"], "id": risk["id"]}],
+        "merge_decision": {"decision": "insufficient_evidence", "reason": "fixture"},
+    }
+    coerced = checker.coerce_result(
+        result,
+        packet=packet,
+        packet_id="structured-risk-fixture",
+        packet_hash="a" * 64,
+        route={"route_evidence_verified": True},
+        finish_reason="stop",
+    )
+    expected = '{"description":"structured risk survives normalization","id":"RR-1"}'
+    assert coerced["residual_risks"].count(expected) == 1
+
+
 def test_all_request_prompts_require_the_canonical_result_fields():
     prompt_paths = (
         RUNTIME / "prompts" / "adversarial_code_checker_prompt_v2_draft.md",

@@ -127,13 +127,13 @@
     },
     {
       "path": "bin/primus-adversarial-code-checker",
-      "bytes": 166918,
-      "sha256": "37692f40d7f2f70464fd1488e4a61e5b26d715cd9acb2c5478045ae84fcbbfc4"
+      "bytes": 167495,
+      "sha256": "7d757843e7127fd17f3da74ae3c6e7e74d21f1f6888bc8ee05d5ad8d49ac7daa"
     },
     {
       "path": "bin/primus-general-code-review",
-      "bytes": 490839,
-      "sha256": "86ff0d22dd9a501ef5d1e7ff483c8389106c29b0830f133c04fa1ea1e8e29736"
+      "bytes": 491508,
+      "sha256": "aa95902d026877c42973fc7acdc7141ef4a456aa5a53db7da2b79b182bcd20fe"
     },
     {
       "path": "bin/primus-grumpy-fast-checker",
@@ -247,7 +247,7 @@
     }
   ],
   "promotion": "shared-runtime-available; production promotion remains owner-authorized",
-  "bundle_hashes_refreshed_at_utc": "2026-12-14T21:35:18Z",
+  "bundle_hashes_refreshed_at_utc": "2026-12-16T14:19:38Z",
   "historical_verification": {
     "gate_result": "verification/empty-boat-v21-result.json",
     "solid_snake_review": "verification/solid-snake-local-review-v1.json",

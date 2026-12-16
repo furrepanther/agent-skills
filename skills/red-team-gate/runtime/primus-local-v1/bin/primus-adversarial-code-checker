@@ -2661,8 +2661,8 @@ def apply_policy_gates(result: dict[str, Any], packet: dict[str, Any], finish_re
             unsafe_no_block_reasons.append(
                 f"reviewer reported {len(unresolved_model_gaps)} unresolved test assertion gap(s)"
             )
-        residual_risks = result.get("residual_risks")
-        if isinstance(residual_risks, list) and residual_risks:
+        residual_risks = normalize_residual_risks(result.get("residual_risks"))
+        if residual_risks:
             unsafe_no_block_reasons.append(
                 f"reviewer reported {len(residual_risks)} unresolved residual risk(s)"
             )
@@ -2738,9 +2738,9 @@ def apply_policy_gates(result: dict[str, Any], packet: dict[str, Any], finish_re
         if not route_evidence.get("model_had_merge_decision") or not str(result.get("merge_decision", {}).get("reason", "")).strip():
             unsafe_no_block_reasons.append("no-block relied on scaffolded, unclear, or missing coverage evidence")
         else:
-            risks = result.get("residual_risks") if isinstance(result.get("residual_risks"), list) else []
+            risks = normalize_residual_risks(result.get("residual_risks"))
             risks.append("no-block accepted with model decision/reason and no findings, but coverage was wrapper-scaffolded or cautious; not production-grade evidence")
-            result["residual_risks"] = list(dict.fromkeys(str(x) for x in risks))
+            result["residual_risks"] = normalize_residual_risks(risks)
             unsafe_no_block_reasons.append(
                 "no-block relied on wrapper-scaffolded, unclear, or weak acceptance coverage"
             )
@@ -2947,6 +2947,26 @@ def uses_default_schema(schema_path: Path) -> bool:
         return any(schema_path == candidate for candidate in candidates)
 
 
+def normalize_residual_risks(value: Any) -> list[str]:
+    """Keep model-supplied risk data while normalizing it to stable strings."""
+    if not isinstance(value, list):
+        return []
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if isinstance(item, str):
+            text = item.strip()
+        else:
+            try:
+                text = json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            except (TypeError, ValueError):
+                text = str(item)
+        if text and text not in seen:
+            seen.add(text)
+            normalized.append(text)
+    return normalized
+
+
 def coerce_result(result: dict[str, Any], *, packet: dict[str, Any], packet_id: str, packet_hash: str, route: dict[str, Any], finish_reason: str) -> dict[str, Any]:
     result["schema_version"] = SCHEMA_VERSION
     result["prompt_version"] = PROMPT_VERSION
@@ -2993,18 +3013,16 @@ def coerce_result(result: dict[str, Any], *, packet: dict[str, Any], packet_id: 
             "gap": f"REVIEWER_OUTPUT_CONTRACT: {requirement_id}: {reason}",
             "blocking": True,
         })
-    residual_risks = result.get("residual_risks")
-    if not isinstance(residual_risks, list):
-        residual_risks = []
-    result["residual_risks"] = list(dict.fromkeys(residual_risks + [
+    residual_risks = normalize_residual_risks(result.get("residual_risks"))
+    result["residual_risks"] = normalize_residual_risks(residual_risks + [
         f"{note}; deterministic checker guard applied; tune prompt/corpus with reviewer evidence"
         for note in guard_notes
-    ]))
+    ])
     reviewed_text_for_residual = stringify_section(packet.get("DIFF_OR_FILES", ""))
     if "/linuxdata/Github/llama.cpp" in reviewed_text_for_residual and "/local_build" in stringify_section(packet.get("ACCEPTANCE_CRITERIA", "")):
-        result["residual_risks"] = list(dict.fromkeys(result["residual_risks"] + [
+        result["residual_risks"] = normalize_residual_risks(result["residual_risks"] + [
             "reviewed diff references /linuxdata/Github/llama.cpp while acceptance requires /local_build"
-        ]))
+        ])
     if not isinstance(result.get("adversarial_checks_performed"), dict):
         result["adversarial_checks_performed"] = {}
     clean_checks = {}
