@@ -71,6 +71,10 @@ def test_solid_snake_uses_exact_bounded_focus_scopes_and_attested_route_coverage
         "size_bytes": len(source.encode("utf-8")),
     }
     original = _packet(2)
+    original["ACCEPTANCE_CRITERIA"] = [{
+        "criterion_id": "AC-001",
+        "text": "The source operation preserves its declared acceptance behavior.",
+    }]
     original["FULL_ARTIFACTS"] = [artifact]
     pointer_digest = "a" * 64
     pointer = {
@@ -91,6 +95,7 @@ def test_solid_snake_uses_exact_bounded_focus_scopes_and_attested_route_coverage
             {
                 "scope_id": "auth-boundary",
                 "intent": "Trace identity validation and authentication failure paths.",
+                "criterion_ids": ["AC-001"],
                 "excerpts": [{"path": path, "start_line": 1, "end_line": 24}],
             },
             {
@@ -117,6 +122,7 @@ def test_solid_snake_uses_exact_bounded_focus_scopes_and_attested_route_coverage
         )
         assert packet["DIFF_OR_FILES"][0]["diff"] == excerpt_content
         assert "SOURCE_PAGES" not in packet
+    assert packets[0]["ACCEPTANCE_CRITERIA"] == original["ACCEPTANCE_CRITERIA"]
     primary_pages = gate._source_review_pages_from_artifacts([artifact])
     lane_packets, lane_pages, selected_budget = gate.lane_packets_for_source_pages(
         original,
