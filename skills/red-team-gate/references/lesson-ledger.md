@@ -260,3 +260,15 @@ lessons_checked: compact packet fields, full digests, named test evidence, fail-
 post_run_disposition: first compact packet blocked because assertion-level oversized-tail proof was only named, not described; corrected packet and fresh full gate returned no blocking defect
 new_lessons: transferred_to_skill
 resolution: require compact TESTS evidence to state the controlling input/boundary and asserted observable result for each nontrivial acceptance criterion; a test name alone is insufficient
+
+## Execution 17 (incomplete MemFab full gate r6)
+
+status: invalid-interrupted
+counted: false
+review_artifact: `/tmp/memfab-semantic-gate-20261210-r6/raw/`
+scope: MemFab durable-batch and semantic-readiness candidate; full local Red-Team Gate
+preflight: candidate suite passed; R6 returned partial raw child responses, then was interrupted before any lane aggregate or gate decision was written
+lessons_checked: verified source-page receipt and parent adjudication
+post_run_disposition: invalid_interrupted_after_raw_chunk_results_were_mistaken_for_final_lane_outcomes
+new_lessons: transferred_to_skill
+resolution: the attempted adjudicator replay was invalid because a wildcard selected an unrelated stale 50-page packet; the exact R6 temporary request directory was removed and no lane aggregate or final result exists. Code flow confirms parent adjudication follows each raw child response, but R6's adjudicated outcome is unknown. Raw child responses are now explicitly non-final in SKILL.md; rerun the unchanged candidate in a fresh evidence directory.
