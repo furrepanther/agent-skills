@@ -114,10 +114,10 @@ def _page_message_parts(content: str) -> tuple[dict, str]:
 
 
 def test_large_local_request_compacts_prompt_schema_without_trimming_source():
-    source = ("value = 12345\n" * 3000).encode("utf-8")[:CHECKER.SOURCE_REVIEW_PAGE_MAX_BYTES].decode("utf-8")
+    source = ("value = 12345\n" * 10000).encode("utf-8")[:CHECKER.SOURCE_REVIEW_PAGE_MAX_BYTES].decode("utf-8")
     packet = _page_packet(source)
     full_prompt = (
-        "full reviewer prompt " * 1200
+        "full reviewer prompt " * 8000
         + "\nAgentic reviewer lane overlay:\n"
         + "Reviewer lane id: testing_lane\n"
         + "Reviewer dimension: testing\n"
@@ -202,10 +202,12 @@ def test_small_request_keeps_full_prompt_and_schema():
 
 
 def test_canonical_max_source_page_fits_the_local_request_envelope():
-    assert WRAPPER.SOURCE_REVIEW_PAGE_MAX_BYTES == 24_000
+    assert WRAPPER.SOURCE_REVIEW_PAGE_MAX_BYTES == 112_000
     assert CHECKER.SOURCE_REVIEW_PAGE_MAX_BYTES == WRAPPER.SOURCE_REVIEW_PAGE_MAX_BYTES
+    assert CHECKER.HARD_MAX_REVIEW_CHARS == 150_000
+    assert CHECKER.MAX_SAFE_LOCAL_REVIEW_REQUEST_BYTES == 192 * 1024
 
-    source = ("value = 12345\n" * 3000).encode("utf-8")[:WRAPPER.SOURCE_REVIEW_PAGE_MAX_BYTES].decode("utf-8")
+    source = ("value = 12345\n" * 10000).encode("utf-8")[:WRAPPER.SOURCE_REVIEW_PAGE_MAX_BYTES].decode("utf-8")
     assert len(source.encode("utf-8")) == WRAPPER.SOURCE_REVIEW_PAGE_MAX_BYTES
     packet = _page_packet(source)
     packet["DIFF_OR_FILES"] += "x" * 6_000
@@ -228,6 +230,7 @@ def test_canonical_max_source_page_fits_the_local_request_envelope():
     )
 
     assert mode == "full"
+    assert full_size <= CHECKER.MAX_SAFE_LOCAL_REVIEW_REQUEST_BYTES
     assert full_size <= CHECKER.MAX_SAFE_LOCAL_REVIEW_REQUEST_BYTES
     assert len(body) <= CHECKER.MAX_SAFE_LOCAL_REVIEW_REQUEST_BYTES
     _envelope, delivered_source = _page_message_parts(payload["messages"][1]["content"])

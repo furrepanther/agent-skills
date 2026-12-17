@@ -1,10 +1,9 @@
 """Shared wire limits for source-complete Red-Team Gate review pages."""
 
-# Keep packet construction and child validation on one byte bound. A full
-# checker request also carries the reviewer contract and acceptance evidence.
-# The 24 KB page ceiling was measured against every enabled SDLC and Solid
-# Snake lane; the largest serialized request retained over 6 KiB of headroom
-# below the checker's conservative 60 KiB local-router envelope.
-SOURCE_REVIEW_PAGE_MAX_BYTES = 24_000
+# Keep packet construction and child validation on one byte bound. The current
+# local router advertises 196,608 safe prompt characters; a 112 KB source page
+# leaves room for the typed receipt, criteria, tests, and reviewer prompt while
+# reducing serial page dispatches for large source-complete packets.
+SOURCE_REVIEW_PAGE_MAX_BYTES = 112_000
 SOURCE_REVIEW_PAGE_SCHEMA = "source_review_page_v1"
-MAX_SAFE_LOCAL_REVIEW_REQUEST_BYTES = 60 * 1024
+MAX_SAFE_LOCAL_REVIEW_REQUEST_BYTES = 192 * 1024

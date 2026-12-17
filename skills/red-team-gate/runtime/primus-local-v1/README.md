@@ -13,7 +13,7 @@ and it does not promote or modify that unfinished research project.
 - Complete source bytes, UTF-8 validity, full digests, duplicate paths, size
   boundaries, acceptance coverage, and cleanup evidence are fail-closed.
 - The wrapper and checker share source-page and request-envelope limits from
-  `lib/source_page_contract.py`: 24,000 source bytes per page and a 60 KiB
+  `lib/source_page_contract.py`: 112,000 source bytes per page and a 192 KiB
   serialized local request ceiling. Every page request must fit before dispatch;
   `request_envelope_too_large` is incomplete review evidence and blocks the gate.
 - The selected base prompt and both compact/large-envelope prompt paths are

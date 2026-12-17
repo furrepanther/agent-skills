@@ -61,16 +61,16 @@ DEFAULT_COMPACT_LANE_PROMPT = RUNTIME_ROOT / "prompts" / "adversarial_code_check
 DEFAULT_COMPACT_LANE_SCHEMA = RUNTIME_ROOT / "schemas" / "adversarial_code_checker_compact_retry_schema_v1.json"
 DEFAULT_COMPACT_GRUMPY_PROMPT = RUNTIME_ROOT / "prompts" / "grumpy_reviewer_compact_prompt_v1.md"
 DEFAULT_REVIEW_TMPDIR = Path(os.getenv("PRIMUS_REVIEW_TMPDIR", "/tmp/primus-review"))
-# The historical 3500-character ceiling was a compatibility guard, not a
-# model/router capacity limit. It cannot carry the now-required verified
-# temporary-evidence pointer for a complete packet. The measured canonical
-# compatibility ceiling is 12000 characters; keep the older values as explicit
-# rollback baselines only.
+# Keep large source-page packets inside the live router's advertised prompt
+# budget. The 150K user-content ceiling reserves 24K characters for the lane
+# system prompt and leaves additional headroom under the router's safe prompt
+# capacity. Router preflight rejects a future profile that cannot honor it.
 LEGACY_SAFE_LANE_REVIEW_CHARS = 3500
 INTERMEDIATE_SAFE_LANE_REVIEW_CHARS = 4000
 SAFE_LANE_REVIEW_CHARS = 12000
-MAX_SAFE_LANE_REVIEW_CHARS = 56000
+MAX_SAFE_LANE_REVIEW_CHARS = 150_000
 VALIDATED_LANE_REVIEW_CHAR_CAPS = (MAX_SAFE_LANE_REVIEW_CHARS,)
+LANE_SYSTEM_PROMPT_HEADROOM_CHARS = 24_000
 # Leave room for child-checker normalization and launcher-injected metadata.
 LANE_COMPACTION_HEADROOM_CHARS = 100
 MIN_SAFE_LANE_REVIEW_CHARS = 800
@@ -90,7 +90,7 @@ TEMP_EVIDENCE_CHUNK_MANIFEST_SCHEMA = "temporary_review_evidence_chunk_manifest_
 TEMP_EVIDENCE_CHUNK_ENVELOPE_SCHEMA = "temporary_review_evidence_chunk_v1"
 # A pointer is not reviewer access by itself. Hydrate every bounded source page
 # into every active reviewer lane. The default 12K lane budget may fall back to
-# the validated 56K lossless ceiling when a complete page and evidence index do
+# the validated 150K lossless ceiling when a complete page and evidence index do
 # not fit together. The wrapper records and verifies full page coverage before
 # it can report a clean lane or final gate.
 # A three-byte prefix (for example ``#!/`` or ``\"\"\"``) is not useful
@@ -240,6 +240,16 @@ def validate_local_router_token_capacity(requested_budgets: list[int]) -> dict[s
         per_slot_context = int(context_policy["per_slot_context_tokens"])
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("local router per-slot context capacity is missing or invalid") from exc
+    try:
+        safe_prompt_chars = int(context_policy["safe_prompt_chars"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("local router safe prompt character capacity is missing or invalid") from exc
+    required_prompt_chars = MAX_SAFE_LANE_REVIEW_CHARS + LANE_SYSTEM_PROMPT_HEADROOM_CHARS
+    if safe_prompt_chars < required_prompt_chars:
+        raise ValueError(
+            "local router safe prompt character capacity cannot support the validated "
+            f"review packet ceiling ({safe_prompt_chars} < {required_prompt_chars})"
+        )
 
     checked: list[dict[str, Any]] = []
     for requested in sorted(set(int(value) for value in requested_budgets)):
@@ -281,6 +291,9 @@ def validate_local_router_token_capacity(requested_budgets: list[int]) -> dict[s
         "model_alias": CANONICAL_LOCAL_MODEL,
         "physical_worker_model": physical_model,
         "cloud_fallback_enabled": False,
+        "safe_prompt_chars": safe_prompt_chars,
+        "validated_lane_content_chars": MAX_SAFE_LANE_REVIEW_CHARS,
+        "lane_system_prompt_headroom_chars": LANE_SYSTEM_PROMPT_HEADROOM_CHARS,
         "router_capabilities_sha256": hashlib.sha256(
             json.dumps(root, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest(),
@@ -498,10 +511,10 @@ def validated_review_budget_candidates(requested_budget: int) -> tuple[int, ...]
     it is not an invented retry tier and may intentionally be below the
     canonical ceiling. Only larger tiers listed in
     ``VALIDATED_LANE_REVIEW_CHAR_CAPS`` may be appended for a
-    no-lossless-representation retry. The canonical 12,000-character tier is
-    currently the only validated larger tier, so a request at that ceiling
-    deliberately returns one candidate and a lossless-fit failure remains
-    blocking rather than silently shrinking required evidence.
+    no-lossless-representation retry. The 150,000-character tier is validated
+    against the router's advertised safe prompt budget before any evidence
+    write; a lossless-fit failure remains blocking rather than silently
+    shrinking required evidence.
     """
     initial_budget = safe_review_chars(requested_budget)
     return tuple(dict.fromkeys(
@@ -5451,25 +5464,23 @@ PAGE_SCOPE_REQUIRED_CHECKS = (
     "external_service_router_behavior",
     "prompt_injection_resistance",
     "truncation_missing_context_risk",
-    "why_no_block_is_justified",
 )
 
 
 def page_scope_only_insufficiency(result: Any, packet: dict[str, Any]) -> bool:
     """Recognize an interim page result whose only limitation is page scope.
 
-    This never clears a concrete finding, gap, residual risk, missing criterion,
-    output-contract failure, or unverified page receipt. The parent still has
-    to reconcile the full criterion ledger after every source page is reviewed.
+    This never clears a concrete finding, substantive test gap, unrelated
+    residual risk, missing criterion, output-contract failure, or unverified
+    page receipt. The parent still reconciles the complete criterion ledger
+    after every verified source page is reviewed.
     """
     if not isinstance(result, dict) or verified_source_page_review_scope(packet) is None:
         return False
     merge = result.get("merge_decision")
     if not isinstance(merge, dict) or merge.get("decision") != "insufficient_evidence":
         return False
-    reason = str(merge.get("reason") or "").lower()
-    if not any(marker in reason for marker in ("ambiguous", "this page", "page slice", "page-scope")):
-        return False
+    source_scope = verified_source_page_review_scope(packet)
     requirements = result.get("requirements_extracted")
     coverage = result.get("acceptance_coverage")
     if not isinstance(requirements, list) or not requirements or not isinstance(coverage, list):
@@ -5506,22 +5517,120 @@ def page_scope_only_insufficiency(result: Any, packet: dict[str, Any]) -> bool:
     gaps = result.get("test_assertion_gaps")
     if not isinstance(gaps, list):
         return False
+    page_scope_evidence = False
     for gap in gaps:
         if not isinstance(gap, dict):
             return False
-        text = str(gap.get("gap") or "")
-        match = re.match(r"REQUIREMENT_STATUS: (R[0-9]+) is ambiguous;", text)
-        if not match or requirements_by_id.get(match.group(1), {}).get("status") != "ambiguous":
+        requirement_id = str(gap.get("requirement_id") or "").strip()
+        if requirements_by_id.get(requirement_id, {}).get("status") != "ambiguous":
             return False
-    for field in ("findings", "residual_risks", "prompt_injection_attempts"):
-        if result.get(field) not in ([], None):
+        if not _verified_page_scope_note(gap.get("gap"), source_scope):
             return False
+        page_scope_evidence = True
+    residual_risks = result.get("residual_risks")
+    if not isinstance(residual_risks, list):
+        return False
+    for risk in residual_risks:
+        if not _verified_page_scope_note(risk, source_scope):
+            return False
+        page_scope_evidence = True
+    findings = result.get("findings")
+    if not isinstance(findings, list) or any(
+        not isinstance(finding, dict) or finding.get("blocking") is not False
+        for finding in findings
+    ):
+        return False
+    if result.get("prompt_injection_attempts") not in ([], None):
+        return False
+    reason = str(merge.get("reason") or "")
+    page_scope_evidence = page_scope_evidence or _verified_page_scope_note(reason, source_scope)
+    if not page_scope_evidence:
+        return False
     checks = result.get("adversarial_checks_performed")
-    return isinstance(checks, dict) and all(
+    if not isinstance(checks, dict) or not all(
         str(checks.get(key) or "").strip()
         and str(checks.get(key) or "").strip().lower() != "not reported by model"
         for key in PAGE_SCOPE_REQUIRED_CHECKS
+    ):
+        return False
+    interim_decision = re.sub(
+        r"\s+", " ", str(checks.get("why_no_block_is_justified") or "").strip().lower()
     )
+    return (
+        "not applicable" in interim_decision
+        and "page-slice" in interim_decision
+        and "lane-wide no-block" in interim_decision
+        and "all verified pages" in interim_decision
+    )
+
+
+def _verified_page_scope_note(value: Any, source_scope: dict[str, Any] | None) -> bool:
+    """Accept only explicit, receipt-bound statements about sibling-page scope."""
+    if not isinstance(value, str) or source_scope is None:
+        return False
+    text = re.sub(r"\s+", " ", value.strip().lower())
+    if not text or "page" not in text:
+        return False
+    concrete_defect_markers = (
+        "bug", "race", "fails", "failure", "missing assertion", "test omits",
+        "does not assert", "unsafe", "stale", "silent", "hang", "dropped",
+        "incorrect", "mismatch", "data loss", "overwritten", "corrupt",
+    )
+    if any(marker in text for marker in concrete_defect_markers):
+        return False
+    page_index = source_scope.get("page_index")
+    explicit_indices = [int(match) for match in re.findall(r"\bpage\s+(\d+)\b", text)]
+    if explicit_indices and any(index != page_index for index in explicit_indices):
+        return False
+    page_absence = any(
+        marker in text
+        for marker in (
+            "not fully visible on page",
+            "not visible on this page",
+            "not visible on page",
+            "not present on this page",
+            "not on this page",
+            "does not contain its source",
+            "not fully visible in this page",
+        )
+    )
+    sibling_continuation = any(
+        marker in text
+        for marker in (
+            "later pages",
+            "sibling pages",
+            "other pages",
+            "remaining pages",
+            "remaining logic",
+            "remaining implementation",
+            "remaining tests",
+        )
+    )
+    page_truncation = any(
+        marker in text
+        for marker in ("page truncated", "page ends mid", "page ends in the middle")
+    )
+    return (page_absence and (sibling_continuation or "does not contain its source" in text)) or (
+        page_truncation and sibling_continuation
+    )
+
+
+def page_scope_coverage_result(
+    result: Any, packet: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Keep raw page-only notes in evidence while excluding them from global gaps."""
+    if not isinstance(result, dict) or not page_scope_only_insufficiency(result, packet):
+        return deep_copy_json(result) if isinstance(result, dict) else {}, {}
+    normalized = deep_copy_json(result)
+    notes = {
+        "disposition": "verified_source_page_scope",
+        "page_index": verified_source_page_review_scope(packet).get("page_index"),
+        "test_assertion_gaps": deep_copy_json(result.get("test_assertion_gaps", [])),
+        "residual_risks": deep_copy_json(result.get("residual_risks", [])),
+    }
+    normalized["test_assertion_gaps"] = []
+    normalized["residual_risks"] = []
+    return normalized, notes
 
 
 def _packet_test_coverage(packet: dict[str, Any]) -> tuple[dict[str, set[str]], set[str]]:
@@ -5598,9 +5707,21 @@ def build_page_criteria_coverage(
             if isinstance(values, list):
                 issue_count += len(values)
                 if values:
-                    blockers.append(
-                        f"source page {page_index} reports unresolved {field} ({len(values)})"
-                    )
+                    if field == "findings":
+                        blocking_findings = [
+                            finding for finding in values
+                            if not isinstance(finding, dict)
+                            or finding.get("blocking") is not False
+                        ]
+                        if blocking_findings:
+                            blockers.append(
+                                f"source page {page_index} reports blocking findings "
+                                f"({len(blocking_findings)})"
+                            )
+                    else:
+                        blockers.append(
+                            f"source page {page_index} reports unresolved {field} ({len(values)})"
+                        )
             elif values not in (None, []):
                 blockers.append(f"source page {page_index} has malformed {field}")
 
@@ -7556,6 +7677,9 @@ def main() -> int:
                             f"- High @ local route evidence: {route_error} | fix: obtain and validate the per-call router receipt"
                         )
                 page_scope_provisional = page_scope_only_insufficiency(result, lane_packet)
+                coverage_result, page_scope_adjudication = page_scope_coverage_result(
+                    result, lane_packet
+                )
                 if page_scope_provisional:
                     page_scope_provisional_count += 1
                 final_result_path = lane_output if lane_output.is_file() else None
@@ -7566,7 +7690,8 @@ def main() -> int:
                 )
                 page_review_results.append({
                     "source_page": page_identity,
-                    "result": deep_copy_json(result) if isinstance(result, dict) else {},
+                    "result": coverage_result,
+                    "page_scope_adjudication": page_scope_adjudication,
                     "result_path": str(final_result_path) if final_result_path is not None else "",
                     "result_sha256_full": final_result_sha256,
                 })
@@ -7588,6 +7713,7 @@ def main() -> int:
                     "stderr_paths": chunk_stderr_paths,
                     "decision": str(merge.get("decision") or ""),
                     "page_scope_provisional": page_scope_provisional,
+                    "page_scope_adjudication": page_scope_adjudication,
                     "findings": deep_copy_json(findings),
                     "parse_error": parse_error,
                     "retry_note": retry_note,

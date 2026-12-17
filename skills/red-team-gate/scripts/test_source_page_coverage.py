@@ -412,6 +412,9 @@ def main() -> int:
     assert MODULE.build_page_criteria_coverage(page_rows[:1], packet, 2)["page_coverage_complete"] is False
 
     provisional_packet = _verified_page_packet()
+    provisional_page_index = MODULE.verified_source_page_review_scope(
+        provisional_packet
+    )["page_index"]
     provisional_result = _page_result(0, "R1")
     provisional_result["merge_decision"] = {
         "decision": "insufficient_evidence",
@@ -421,13 +424,62 @@ def main() -> int:
         key: "Checked within this page's evidence scope."
         for key in MODULE.PAGE_SCOPE_REQUIRED_CHECKS
     }
+    provisional_result["test_assertion_gaps"] = [{
+        "requirement_id": "R2",
+        "gap": (
+            "Large-update recovery is not fully visible on page "
+            f"{provisional_page_index}; the remaining logic is on later pages."
+        ),
+        "blocking": False,
+    }]
+    provisional_result["residual_risks"] = [
+        "Page truncated mid-function; remaining logic reviewed in sibling pages."
+    ]
+    provisional_result["adversarial_checks_performed"]["why_no_block_is_justified"] = (
+        "Not applicable: page-slice result; lane-wide no-block decision is deferred "
+        "until all verified pages are reconciled."
+    )
     assert MODULE.page_scope_only_insufficiency(provisional_result, provisional_packet) is True
+    coverage_result, adjudication = MODULE.page_scope_coverage_result(
+        provisional_result, provisional_packet
+    )
+    assert adjudication["disposition"] == "verified_source_page_scope"
+    assert adjudication["page_index"] == provisional_page_index
+    assert coverage_result["test_assertion_gaps"] == []
+    assert coverage_result["residual_risks"] == []
+    assert len(adjudication["test_assertion_gaps"]) == 1
+    assert len(adjudication["residual_risks"]) == 1
+
+    missing_interim_decision = MODULE.deep_copy_json(provisional_result)
+    missing_interim_decision["adversarial_checks_performed"]["why_no_block_is_justified"] = (
+        "not reported by model"
+    )
+    assert MODULE.page_scope_only_insufficiency(
+        missing_interim_decision, provisional_packet
+    ) is False
+
     provisional_result["test_assertion_gaps"].append({
         "requirement_id": "R1",
         "gap": "The recovery test omits the terminal retry assertion.",
         "blocking": True,
     })
     assert MODULE.page_scope_only_insufficiency(provisional_result, provisional_packet) is False
+    unnormalized, no_adjudication = MODULE.page_scope_coverage_result(
+        provisional_result, provisional_packet
+    )
+    assert no_adjudication == {}
+    assert len(unnormalized["test_assertion_gaps"]) == 2
+
+    wrong_page = MODULE.deep_copy_json(provisional_result)
+    other_page_index = provisional_page_index + 1
+    wrong_page["test_assertion_gaps"] = [{
+        "requirement_id": "R2",
+        "gap": (
+            "Large-update recovery is not visible on page "
+            f"{other_page_index}; implementation is on later pages."
+        ),
+    }]
+    assert MODULE.page_scope_only_insufficiency(wrong_page, provisional_packet) is False
 
     valid_receipt = receipts[0]
     assert MODULE.local_route_receipt_valid(valid_receipt)

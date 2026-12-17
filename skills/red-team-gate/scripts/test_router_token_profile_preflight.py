@@ -25,6 +25,7 @@ loader.exec_module(REVIEW)
 def router_documents(*, cloud: bool = False, max_completion: int = 8192,
                      min_after_pressure: int = 8192, max_prompt: int = 11264,
                      max_total: int = 19456, per_slot: int = 19456,
+                     safe_prompt_chars: int = 196608,
                      alias: str = "local-inference-11888") -> tuple[dict, dict]:
     root = {
         "route_mode": "local_router_fail_loud",
@@ -47,7 +48,10 @@ def router_documents(*, cloud: bool = False, max_completion: int = 8192,
                 },
             }
         },
-        "context_policy": {"per_slot_context_tokens": per_slot},
+        "context_policy": {
+            "per_slot_context_tokens": per_slot,
+            "safe_prompt_chars": safe_prompt_chars,
+        },
     }
     models = {"data": [{"id": alias}, {"id": "qwen4-35b-a3b-1m"}]}
     return root, models
@@ -95,6 +99,8 @@ def main() -> int:
     result = run_with(root, models, [8192, 4096, 768])
     assert result["physical_worker_model"] == "qwen4-35b-a3b-1m"
     assert result["cloud_fallback_enabled"] is False
+    assert result["safe_prompt_chars"] == 196608
+    assert result["validated_lane_content_chars"] + result["lane_system_prompt_headroom_chars"] <= 196608
     assert len(result["router_capabilities_sha256"]) == 64
     assert len(result["model_catalog_sha256"]) == 64
 
@@ -121,6 +127,14 @@ def main() -> int:
         assert "prompt/total/per-slot context" in str(exc)
     else:
         raise AssertionError("overcommitted context profile was accepted")
+
+    root, models = router_documents(safe_prompt_chars=170000)
+    try:
+        run_with(root, models, [8192])
+    except ValueError as exc:
+        assert "safe prompt character capacity" in str(exc)
+    else:
+        raise AssertionError("router profile below the page-review ceiling was accepted")
 
     with mock.patch.dict(REVIEW.os.environ, {"PRIMUS_INFERENCE_ROUTER_V1_URL": "http://192.168.0.86:11888/v1"}):
         with mock.patch.object(REVIEW.urllib.request, "build_opener") as build_opener:

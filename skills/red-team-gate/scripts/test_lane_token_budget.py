@@ -64,7 +64,8 @@ def main() -> int:
             argv = module.lane_command(
                 Path("/bin/true"), Path("/dev/null"), test_lane,
                 Path("/tmp/input.json"), Path("/tmp/output.json"), Path("/tmp/raw.json"),
-                1.0, Path("/tmp"), requested, 56000, 12000,
+                1.0, Path("/tmp"), requested,
+                module.MAX_SAFE_LANE_REVIEW_CHARS, module.SAFE_LANE_REVIEW_CHARS,
             )
             actual = int(argv[argv.index("--max-tokens") + 1])
             assert actual == expected, f"{lane.get('id')} emitted max-tokens={actual}, expected {expected}"

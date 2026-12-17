@@ -12,7 +12,7 @@
 3. Construct the packet with the shared builder and verify its serialized
    digest before dispatch.
 4. Preflight every source-page request with the exact checker serializer. All
-   pages must remain within the shared 60 KiB request ceiling; an oversized
+   pages must remain within the shared 192 KiB request ceiling; an oversized
    page is a delivery failure and must be split and rechecked before dispatch.
 5. Run `bin/run-red-team-gate` with `--local`, an explicit input packet, an
    output file, and a task-scoped raw-output directory under `/tmp`.

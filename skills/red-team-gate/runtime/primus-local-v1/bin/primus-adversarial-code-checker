@@ -54,9 +54,9 @@ DEFAULT_SCHEMA = RUNTIME_ROOT / "schemas" / "adversarial_code_checker_result_sch
 DEFAULT_COMPACT_REQUEST_PROMPT = RUNTIME_ROOT / "prompts" / "adversarial_code_checker_compact_retry_prompt_v1.md"
 DEFAULT_LARGE_ENVELOPE_PROMPT = RUNTIME_ROOT / "prompts" / "adversarial_code_checker_large_envelope_prompt_v1.md"
 DEFAULT_COMPACT_REQUEST_SCHEMA = RUNTIME_ROOT / "schemas" / "adversarial_code_checker_compact_retry_schema_v1.json"
-DEFAULT_MAX_PACKET_BYTES = 65536
+DEFAULT_MAX_PACKET_BYTES = 256 * 1024
 DEFAULT_MAX_REVIEW_CHARS = 12000
-HARD_MAX_REVIEW_CHARS = 56000
+HARD_MAX_REVIEW_CHARS = 150_000
 # A three-byte prefix is metadata-like rather than useful source evidence.
 # Keep the sample bounded while leaving the complete bytes in the verified
 # temporary pointer.
