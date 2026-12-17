@@ -4567,7 +4567,7 @@ def purge_temporary_evidence_pointers(
     deleted: list[str] = []
     mcp_delete_available = _common_mcp_advertises_memory_tool("memory_delete")
     if not mcp_delete_available:
-        logger.info(
+        LOGGER.info(
             "Common MCP does not advertise memory_delete; using the exact local "
             "Memory API delete route and retaining MCP exact-readback verification"
         )

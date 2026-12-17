@@ -177,3 +177,30 @@ def test_advertised_mcp_delete_remains_preferred(monkeypatch):
     )
     assert calls and calls[0][0] == "memory_delete"
 
+
+def test_bounded_pointer_cleanup_uses_local_fallback_when_delete_tool_is_absent(monkeypatch):
+    routes = []
+    pointer = {
+        "memory_id": "lg-temporary-exact-id",
+        "entry_id": "lg-temporary-exact-id",
+        "record_kind": "temporary_review_evidence",
+        "canonical": False,
+    }
+    monkeypatch.setattr(module, "verify_temporary_evidence_pointer", lambda _pointer: None)
+    monkeypatch.setattr(module, "_common_mcp_advertises_memory_tool", lambda _name: False)
+    monkeypatch.setattr(
+        module,
+        "_delete_temporary_evidence_record",
+        lambda memory_id, entry_id, *, mcp_delete_available: routes.append(
+            (memory_id, entry_id, mcp_delete_available)
+        ) or {"deleted": True, "found": True},
+    )
+    monkeypatch.setattr(
+        module,
+        "_memory_exact_result",
+        lambda _memory_id: (_ for _ in ()).throw(RuntimeError("record did not find exact id")),
+    )
+    deleted = module.purge_temporary_evidence_pointers([pointer], max_records=1)
+    assert deleted == ["lg-temporary-exact-id"]
+    assert routes == [("lg-temporary-exact-id", "lg-temporary-exact-id", False)]
+
