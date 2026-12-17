@@ -148,6 +148,40 @@ def test_rest_delete_fallback_uses_exact_identity_and_requires_receipt(monkeypat
     ]
 
 
+def test_exact_readback_can_use_local_identity_surface_without_mcp_fallback(monkeypatch):
+    api_calls = []
+
+    def api_call(path, payload):
+        api_calls.append((path, dict(payload)))
+        return {"status": "ok", "count": 0, "results": []}
+
+    monkeypatch.setattr(module, "_memory_api_json", api_call)
+    monkeypatch.setattr(
+        module,
+        "_common_mcp_memory_call",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("authoritative local exact absence must not fall through to MCP")
+        ),
+    )
+    with pytest.raises(RuntimeError, match="did not find .* after 1 bounded read probes"):
+        module._memory_exact_result(
+            "lg-temporary-exact-id",
+            lookup_query="lg-temporary-exact-id",
+            allow_mcp_fallback=False,
+        )
+    assert api_calls == [
+        (
+            "/search",
+            {
+                "query": "lg-temporary-exact-id",
+                "limit": 10,
+                "user_id": "global",
+                "force_exact": True,
+            },
+        )
+    ]
+
+
 def test_queued_delete_reconciles_success_when_exact_id_is_absent(monkeypatch):
     monkeypatch.setattr(
         module,
@@ -188,7 +222,7 @@ def test_queued_delete_still_present_is_not_replayed(monkeypatch):
             "deleted": False,
         }
 
-    def exact(memory_id, *, lookup_query=""):
+    def exact(memory_id, *, lookup_query="", allow_mcp_fallback=True):
         exact_calls.append((memory_id, lookup_query))
         return {"memory_id": memory_id, "entry_id": lookup_query, "write_state": "pending_delete"}
 
@@ -272,7 +306,11 @@ def test_bounded_pointer_cleanup_uses_local_fallback_when_delete_tool_is_absent(
         "record_kind": "temporary_review_evidence",
         "canonical": False,
     }
-    monkeypatch.setattr(module, "verify_temporary_evidence_pointer", lambda _pointer: None)
+    monkeypatch.setattr(
+        module,
+        "verify_temporary_evidence_pointer",
+        lambda _pointer, **_kwargs: None,
+    )
     monkeypatch.setattr(module, "_common_mcp_advertises_memory_tool", lambda _name: False)
     monkeypatch.setattr(
         module,
@@ -284,7 +322,9 @@ def test_bounded_pointer_cleanup_uses_local_fallback_when_delete_tool_is_absent(
     monkeypatch.setattr(
         module,
         "_memory_exact_result",
-        lambda _memory_id: (_ for _ in ()).throw(RuntimeError("record did not find exact id")),
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("record did not find exact id")
+        ),
     )
     deleted = module.purge_temporary_evidence_pointers([pointer], max_records=1)
     assert deleted == ["lg-temporary-exact-id"]
@@ -316,12 +356,14 @@ def test_bounded_pointer_cleanup_resumes_after_child_was_already_deleted(monkeyp
     monkeypatch.setattr(
         module,
         "_verified_temporary_evidence_pointer_record",
-        lambda _pointer: ({}, {"storage_format": module.TEMP_EVIDENCE_CHUNK_MANIFEST_SCHEMA}, "d" * 64),
+        lambda _pointer, **_kwargs: (
+            {}, {"storage_format": module.TEMP_EVIDENCE_CHUNK_MANIFEST_SCHEMA}, "d" * 64
+        ),
     )
     monkeypatch.setattr(
         module,
         "_chunked_temporary_evidence_child_refs",
-        lambda _pointer, *, verify_children: refs_calls.append(verify_children) or [child],
+        lambda _pointer, *, verify_children, **_kwargs: refs_calls.append(verify_children) or [child],
     )
     monkeypatch.setattr(module, "_common_mcp_advertises_memory_tool", lambda _name: False)
     monkeypatch.setattr(
@@ -338,7 +380,9 @@ def test_bounded_pointer_cleanup_resumes_after_child_was_already_deleted(monkeyp
     monkeypatch.setattr(
         module,
         "_memory_exact_result",
-        lambda _memory_id: (_ for _ in ()).throw(RuntimeError("exact lookup did not find id")),
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("exact lookup did not find id")
+        ),
     )
     completed = module.purge_temporary_evidence_pointers([pointer], max_records=2)
     assert refs_calls == [False]
@@ -404,7 +448,7 @@ def test_partial_cleanup_skips_exactly_absent_child_and_deletes_remaining(monkey
     deleted = set()
     calls = []
 
-    def exact(memory_id, *, lookup_query=""):
+    def exact(memory_id, *, lookup_query="", allow_mcp_fallback=True):
         if memory_id == absent_id or memory_id in deleted:
             raise RuntimeError(f"exact lookup did not find {memory_id}")
         return record
@@ -433,7 +477,7 @@ def test_rest_delete_timeout_pending_exact_record_is_not_replayed(monkeypatch):
         calls.append((path, timeout_s))
         raise RuntimeError("Memory Fabric /memory/delete failed: TimeoutError: timed out")
 
-    def exact(memory_id, *, lookup_query=""):
+    def exact(memory_id, *, lookup_query="", allow_mcp_fallback=True):
         exact_calls.append((memory_id, lookup_query))
         return {"memory_id": memory_id, "write_state": "pending_delete"}
 

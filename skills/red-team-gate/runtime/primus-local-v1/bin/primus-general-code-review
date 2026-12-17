@@ -2708,6 +2708,7 @@ def _read_chunk_manifest(
     metadata: dict[str, Any],
     *,
     verify_children: bool = True,
+    allow_mcp_fallback: bool = True,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Verify a manifest and, normally, every child before returning its bytes."""
     memory_id = str(pointer.get("memory_id") or "").strip()
@@ -2811,7 +2812,11 @@ def _read_chunk_manifest(
                 }
             )
             continue
-        child_record = _memory_exact_result(child_memory_id, lookup_query=child_entry_id)
+        child_record = _memory_exact_result(
+            child_memory_id,
+            lookup_query=child_entry_id,
+            allow_mcp_fallback=allow_mcp_fallback,
+        )
         child_metadata = child_record.get("metadata")
         if not isinstance(child_metadata, dict):
             child_metadata = {}
@@ -3192,7 +3197,9 @@ def _reconcile_temporary_delete_outcome(
     """Resolve a delete receipt by exact identity and never replay an uncertain write."""
     queue_id = response_summary.get("queue_id")
     try:
-        record = _memory_exact_result(memory_id, lookup_query=entry_id)
+        record = _memory_exact_result(
+            memory_id, lookup_query=entry_id, allow_mcp_fallback=False
+        )
     except RuntimeError as exc:
         if "did not find" in str(exc).lower():
             return {
@@ -3429,14 +3436,20 @@ def _memory_write_identity(response: dict[str, Any]) -> tuple[str, str]:
     return memory_id, entry_id
 
 
-def _memory_exact_result(memory_id: str, *, lookup_query: str = "") -> dict[str, Any]:
+def _memory_exact_result(
+    memory_id: str,
+    *,
+    lookup_query: str = "",
+    allow_mcp_fallback: bool = True,
+) -> dict[str, Any]:
     retrieval_queries: list[str] = []
     for query in (str(lookup_query or "").strip(), memory_id):
         if query and query not in retrieval_queries:
             retrieval_queries.append(query)
     last_error = ""
     mcp_fallback_used = False
-    for attempt in range(1, MEMORY_EXACT_RECONCILE_ATTEMPTS + 1):
+    attempt_limit = MEMORY_EXACT_RECONCILE_ATTEMPTS if allow_mcp_fallback else 1
+    for attempt in range(1, attempt_limit + 1):
         try:
             response = _memory_api_json(
                 "/search",
@@ -3472,7 +3485,11 @@ def _memory_exact_result(memory_id: str, *, lookup_query: str = "") -> dict[str,
             # This compatibility fallback runs once per exact reconciliation;
             # repeating MCP reads on every probe can exhaust SimpleMem's shared
             # per-client request budget and create a false transport failure.
-            mcp_fallback_queries = retrieval_queries if not mcp_fallback_used else []
+            mcp_fallback_queries = (
+                retrieval_queries
+                if allow_mcp_fallback and not mcp_fallback_used
+                else []
+            )
             mcp_fallback_used = True
             for retrieval_query in mcp_fallback_queries:
                 retrieved = _common_mcp_memory_call(
@@ -3515,12 +3532,12 @@ def _memory_exact_result(memory_id: str, *, lookup_query: str = "") -> dict[str,
             last_error = f"exact identity not visible on probe {attempt}"
         except RuntimeError as exc:
             last_error = str(exc)
-        if attempt < MEMORY_EXACT_RECONCILE_ATTEMPTS:
+        if attempt < attempt_limit:
             time.sleep(MEMORY_EXACT_RECONCILE_INTERVAL_S)
     detail = f"; last_error={last_error[:500]}" if last_error else ""
     raise RuntimeError(
         f"Memory Fabric exact verification did not find {memory_id} after "
-        f"{MEMORY_EXACT_RECONCILE_ATTEMPTS} bounded read probes{detail}"
+        f"{attempt_limit} bounded read probes{detail}"
     )
 
 
@@ -4456,6 +4473,8 @@ def write_temporary_evidence_record(packet: dict[str, Any]) -> dict[str, Any]:
 
 def _verified_temporary_evidence_pointer_record(
     pointer: dict[str, Any],
+    *,
+    allow_mcp_fallback: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     """Validate a root pointer and return its exact record and metadata."""
     memory_id = str(pointer.get("memory_id") or "").strip()
@@ -4478,7 +4497,11 @@ def _verified_temporary_evidence_pointer_record(
     lookup_query = ""
     if isinstance(lookup, dict):
         lookup_query = str(lookup.get("query") or "").strip()
-    record = _memory_exact_result(memory_id, lookup_query=lookup_query)
+    record = _memory_exact_result(
+        memory_id,
+        lookup_query=lookup_query,
+        allow_mcp_fallback=allow_mcp_fallback,
+    )
     raw_metadata = record.get("metadata")
     metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
     storage_format = str(pointer.get("storage_format") or metadata.get("storage_format") or "")
@@ -4538,10 +4561,15 @@ def _verified_temporary_evidence_pointer_record(
 
 
 def _chunked_temporary_evidence_child_refs(
-    pointer: dict[str, Any], *, verify_children: bool = True
+    pointer: dict[str, Any],
+    *,
+    verify_children: bool = True,
+    allow_mcp_fallback: bool = True,
 ) -> list[dict[str, Any]]:
     """Return verified child identities for an exact bounded cleanup operation."""
-    record, metadata, _ = _verified_temporary_evidence_pointer_record(pointer)
+    record, metadata, _ = _verified_temporary_evidence_pointer_record(
+        pointer, allow_mcp_fallback=allow_mcp_fallback
+    )
     storage_format = str(pointer.get("storage_format") or metadata.get("storage_format") or "")
     if not storage_format:
         return []
@@ -4552,14 +4580,22 @@ def _chunked_temporary_evidence_child_refs(
     ):
         raise RuntimeError("temporary evidence manifest storage format mismatch")
     _, child_refs = _read_chunk_manifest(
-        pointer, record, metadata, verify_children=verify_children
+        pointer,
+        record,
+        metadata,
+        verify_children=verify_children,
+        allow_mcp_fallback=allow_mcp_fallback,
     )
     return child_refs
 
 
-def verify_temporary_evidence_pointer(pointer: dict[str, Any]) -> None:
+def verify_temporary_evidence_pointer(
+    pointer: dict[str, Any], *, allow_mcp_fallback: bool = True
+) -> None:
     """Recheck an inherited pointer before using it for a compact handoff."""
-    record, metadata, _ = _verified_temporary_evidence_pointer_record(pointer)
+    record, metadata, _ = _verified_temporary_evidence_pointer_record(
+        pointer, allow_mcp_fallback=allow_mcp_fallback
+    )
     storage_format = str(pointer.get("storage_format") or metadata.get("storage_format") or "")
     if storage_format:
         if storage_format != TEMP_EVIDENCE_CHUNK_MANIFEST_SCHEMA:
@@ -4568,7 +4604,9 @@ def verify_temporary_evidence_pointer(pointer: dict[str, Any]) -> None:
             metadata and metadata.get("storage_format") not in (None, storage_format)
         ):
             raise RuntimeError("temporary evidence manifest storage format mismatch")
-        _read_chunk_manifest(pointer, record, metadata)
+        _read_chunk_manifest(
+            pointer, record, metadata, allow_mcp_fallback=allow_mcp_fallback
+        )
 
 
 def ensure_temporary_evidence_pointer(packet: dict[str, Any], max_review_chars: int) -> dict[str, Any]:
@@ -4656,12 +4694,14 @@ def purge_temporary_evidence_pointers(
             # parent manifest remains intact. Validate the parent and manifest
             # independently, then let the child cleanup reconcile each exact
             # ID one at a time instead of rejecting the entire retry.
-            _verified_temporary_evidence_pointer_record(pointer)
+            _verified_temporary_evidence_pointer_record(
+                pointer, allow_mcp_fallback=False
+            )
             child_refs = _chunked_temporary_evidence_child_refs(
-                pointer, verify_children=False
+                pointer, verify_children=False, allow_mcp_fallback=False
             )
         else:
-            verify_temporary_evidence_pointer(pointer)
+            verify_temporary_evidence_pointer(pointer, allow_mcp_fallback=False)
             child_refs = []
         root_reference = {
             "memory_id": memory_id,
@@ -4708,14 +4748,16 @@ def purge_temporary_evidence_pointers(
         memory_id = cleanup_root["memory_id"]
         entry_id = cleanup_root["root_reference"]["entry_id"]
         if cleanup_root["storage_format"]:
-            _verified_temporary_evidence_pointer_record(pointer)
+            _verified_temporary_evidence_pointer_record(
+                pointer, allow_mcp_fallback=False
+            )
         else:
-            verify_temporary_evidence_pointer(pointer)
+            verify_temporary_evidence_pointer(pointer, allow_mcp_fallback=False)
         _delete_temporary_evidence_record(
             memory_id, entry_id, mcp_delete_available=mcp_delete_available
         )
         try:
-            _memory_exact_result(memory_id)
+            _memory_exact_result(memory_id, allow_mcp_fallback=False)
         except RuntimeError as exc:
             if "did not find" not in str(exc):
                 raise
@@ -4753,7 +4795,11 @@ def purge_partial_temporary_evidence(
             raise ValueError("partial temporary evidence cleanup requires a full envelope digest")
         seen_memory_ids.add(memory_id)
         try:
-            record = _memory_exact_result(memory_id, lookup_query=entry_id)
+            record = _memory_exact_result(
+                memory_id,
+                lookup_query=entry_id,
+                allow_mcp_fallback=False,
+            )
         except RuntimeError as exc:
             if "did not find" in str(exc).lower():
                 completed.add(memory_id)
@@ -4829,7 +4875,11 @@ def purge_partial_temporary_evidence(
             mcp_delete_available=mcp_delete_available,
         )
         try:
-            _memory_exact_result(memory_id)
+            _memory_exact_result(
+                memory_id,
+                lookup_query=reference["entry_id"],
+                allow_mcp_fallback=False,
+            )
         except RuntimeError as exc:
             if "did not find" not in str(exc):
                 raise

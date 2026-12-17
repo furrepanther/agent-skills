@@ -46,12 +46,13 @@ and it does not promote or modify that unfinished research project.
   rejected.
 - Temporary evidence cleanup discovers the connected upstream's advertised
   tools. It uses `memory_delete` when present; if the healthy upstream omits
-  that tool, it uses the exact local `/memory/delete` route with MCP exact
-  readback verification. Delete requests have a longer response wait than
-  reads. A queued receipt is asynchronous, not a completed deletion: exact
-  absence resolves it, while a still-present `pending_delete` record stops
-  cleanup without replay. A timeout or contradictory receipt is reconciled by
-  exact identity; never replay blindly, and resume from the verified manifest.
+  that tool, it uses the exact local `/memory/delete` route and verifies the
+  target through the local exact `/search` API. Cleanup does not fall through
+  to semantic MCP retrieval when that authoritative exact API reports absence.
+  A queued receipt is asynchronous, not a completed deletion: exact absence
+  resolves it, while a still-present `pending_delete` record stops cleanup
+  without replay. A timeout or contradictory receipt is reconciled by exact
+  identity; never replay blindly, and resume from the verified manifest.
 - Targeted repair may rebuild an affected lane from the authoritative packet,
   but it may not weaken a finding or retry an unchanged packet.
 - Temporary generated configuration and review material belongs under `/tmp`;
