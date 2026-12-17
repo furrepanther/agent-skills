@@ -93,3 +93,87 @@ def test_refresh_rejects_explicit_disconnected_upstream(monkeypatch):
         module._refresh_memory_gateway_session()
     assert client.closed is True
 
+
+def test_gateway_tool_discovery_detects_missing_memory_delete(monkeypatch):
+    class FakeClient:
+        @staticmethod
+        def call_gateway_tool(_name, _arguments):
+            return {
+                "status": "ok",
+                "upstreams": [
+                    {"name": "antigravity_local", "status": "ok", "tool_count": 36}
+                ],
+                "tools": [{"name": "memory_retrieve"}, {"name": "memory_store"}],
+            }
+
+        @staticmethod
+        def extract_payload(response):
+            return response
+
+    monkeypatch.setattr(module, "_COMMON_MCP_CLIENT", FakeClient())
+    assert module._common_mcp_advertises_memory_tool("memory_delete") is False
+
+
+def test_rest_delete_fallback_uses_exact_identity_and_requires_receipt(monkeypatch):
+    calls = []
+
+    def api_call(path, payload):
+        calls.append((path, dict(payload)))
+        return {"status": "ok", "found": True, "deleted": True}
+
+    monkeypatch.setattr(module, "_memory_api_json", api_call)
+    monkeypatch.setattr(
+        module,
+        "_common_mcp_memory_call",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("unadvertised MCP delete tool must not be called")
+        ),
+    )
+    result = module._delete_temporary_evidence_record(
+        "lg-temporary-exact-id", "lg-temporary-exact-id", mcp_delete_available=False
+    )
+    assert result["deleted"] is True
+    assert calls == [
+        (
+            "/memory/delete",
+            {
+                "memory_id": "lg-temporary-exact-id",
+                "entry_id": "lg-temporary-exact-id",
+                "user_id": "global",
+                "reason": "temporary review evidence no longer needed",
+                "origin_tool": "primus-general-code-review",
+            },
+        )
+    ]
+
+
+def test_rest_delete_fallback_rejects_missing_or_queued_result(monkeypatch):
+    monkeypatch.setattr(
+        module, "_memory_api_json", lambda *_args, **_kwargs: {"queued": True, "found": True}
+    )
+    with pytest.raises(RuntimeError, match="did not delete"):
+        module._delete_temporary_evidence_record(
+            "lg-temporary-exact-id", "lg-temporary-exact-id", mcp_delete_available=False
+        )
+
+
+def test_advertised_mcp_delete_remains_preferred(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        module,
+        "_common_mcp_memory_call",
+        lambda tool, payload: calls.append((tool, dict(payload)))
+        or {"deleted": True, "found": True},
+    )
+    monkeypatch.setattr(
+        module,
+        "_memory_api_json",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("local API fallback must not replace an advertised MCP tool")
+        ),
+    )
+    module._delete_temporary_evidence_record(
+        "lg-temporary-exact-id", "lg-temporary-exact-id", mcp_delete_available=True
+    )
+    assert calls and calls[0][0] == "memory_delete"
+

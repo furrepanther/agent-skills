@@ -3039,6 +3039,88 @@ def _refresh_memory_gateway_session() -> None:
             ) from exc
 
 
+def _common_mcp_advertises_memory_tool(tool_name: str) -> bool:
+    """Return whether the connected local upstream advertises one exact tool."""
+    global _COMMON_MCP_CLIENT
+    with _COMMON_MCP_CLIENT_LOCK:
+        client: Any | None = None
+        try:
+            if _COMMON_MCP_CLIENT is None:
+                client_type = _load_common_mcp_client()
+                _COMMON_MCP_CLIENT = client_type(
+                    source_runner="primus-general-code-review"
+                )
+            client = _COMMON_MCP_CLIENT
+            response = client.call_gateway_tool(
+                "gateway_list_tools",
+                {
+                    "upstream": "antigravity_local",
+                    "query": "memory",
+                    "include_schema": False,
+                },
+            )
+            payload = _unwrap_memory_tool_payload(client.extract_payload(response))
+            if not isinstance(payload, dict) or payload.get("status") != "ok":
+                raise RuntimeError(f"gateway tool discovery returned {payload!r}")
+            upstreams = payload.get("upstreams")
+            matching = [
+                item
+                for item in upstreams
+                if isinstance(item, dict)
+                and item.get("name") == "antigravity_local"
+            ] if isinstance(upstreams, list) else []
+            if len(matching) != 1 or not gateway_upstream_is_ready(
+                matching[0], expected_name="antigravity_local"
+            ):
+                raise RuntimeError("required antigravity_local upstream is not ready")
+            tools = payload.get("tools")
+            if not isinstance(tools, list):
+                raise RuntimeError("gateway tool discovery returned no tool list")
+            return any(
+                isinstance(item, dict) and item.get("name") == tool_name
+                for item in tools
+            )
+        except Exception as exc:
+            if _COMMON_MCP_CLIENT is client:
+                _COMMON_MCP_CLIENT = None
+            try:
+                if client is not None:
+                    client.close()
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"Memory Fabric gateway tool discovery failed: {type(exc).__name__}: {exc}"
+            ) from exc
+
+
+def _delete_temporary_evidence_record(
+    memory_id: str,
+    entry_id: str,
+    *,
+    mcp_delete_available: bool,
+) -> dict[str, Any]:
+    """Delete one already-verified temporary record and require a receipt."""
+    payload = {
+        "memory_id": memory_id,
+        "entry_id": entry_id,
+        "user_id": "global",
+        "reason": "temporary review evidence no longer needed",
+        "origin_tool": "primus-general-code-review",
+    }
+    if mcp_delete_available:
+        response = _common_mcp_memory_call("memory_delete", payload)
+    else:
+        # This fallback is reached only after exact gateway capability
+        # discovery proves memory_delete is absent. The caller has already
+        # verified the temporary pointer, its manifest, and the exact child
+        # identities; cleanup still requires MCP exact-readback below.
+        response = _memory_api_json("/memory/delete", payload)
+    result = response.get("result") if isinstance(response.get("result"), dict) else response
+    if result.get("deleted") is not True or result.get("found") is not True:
+        raise RuntimeError(f"Memory Fabric cleanup did not delete {memory_id}")
+    return result
+
+
 def _nested_memory_value(value: Any, keys: tuple[str, ...]) -> str:
     """Find a scalar identity in the small, known MCP result envelope."""
     if isinstance(value, dict):
@@ -4483,27 +4565,19 @@ def purge_temporary_evidence_pointers(
         raise ValueError(f"bounded Memory Fabric cleanup refused {len(records)} exact records > {max_records}")
 
     deleted: list[str] = []
+    mcp_delete_available = _common_mcp_advertises_memory_tool("memory_delete")
+    if not mcp_delete_available:
+        logger.info(
+            "Common MCP does not advertise memory_delete; using the exact local "
+            "Memory API delete route and retaining MCP exact-readback verification"
+        )
     for reference in records:
         memory_id = reference["memory_id"]
         entry_id = reference["entry_id"]
-        # Temporary-review pointers identify SimpleMem raw entries. The REST
-        # mutation projection can report them missing while MCP exact lookup
-        # still proves they exist, so delete through the same MCP plane used
-        # for the required post-delete verification.
-        response = _common_mcp_memory_call(
-            "memory_delete",
-            {
-                "memory_id": memory_id,
-                "entry_id": entry_id,
-                "user_id": "global",
-                "reason": "temporary review evidence no longer needed",
-                "origin_tool": "primus-general-code-review",
-            },
-        )
-        result = response.get("result") if isinstance(response.get("result"), dict) else response
         # Fail closed: only explicit deleted=true and found=true are accepted.
-        if result.get("deleted") is not True or result.get("found") is not True:
-            raise RuntimeError(f"Memory Fabric MCP cleanup did not delete {memory_id}")
+        _delete_temporary_evidence_record(
+            memory_id, entry_id, mcp_delete_available=mcp_delete_available
+        )
         # Re-read through MCP so REST projection drift cannot fake cleanup success.
         try:
             _memory_exact_result(memory_id)
