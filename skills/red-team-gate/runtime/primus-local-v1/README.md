@@ -79,8 +79,6 @@ owner-approved promotion.
 See `MANIFEST.json` for exact source and bundle hashes, and `RUN.md` for the
 cross-system installation/verification procedure.
 
-The files under `verification/` are historical receipts retained for audit
-context. Never use them to satisfy a lane, prove the current model route, or
-claim an empty boat for a new task. Every task requires a fresh source-complete
-packet, new per-lane route receipts, a fresh Grumpy result, and current cleanup
-evidence.
+No historical gate receipts are included in this runtime bundle. Every task
+requires a fresh source-complete packet, new per-lane route receipts, a fresh
+Grumpy result, and current cleanup evidence.

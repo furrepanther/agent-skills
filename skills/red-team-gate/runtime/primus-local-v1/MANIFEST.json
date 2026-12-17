@@ -117,8 +117,8 @@
   "bundle_files": [
     {
       "path": "README.md",
-      "bytes": 4786,
-      "sha256": "762fe1a169087d078672a48003cb16cf3a96ebda5d3f7d3032d4a7573a9f4684"
+      "bytes": 4663,
+      "sha256": "49c36cf3288c69a9ef97088a0aff445cce2b17bce7e1c186cd5d6e1d24e2f3d3"
     },
     {
       "path": "RUN.md",
@@ -244,37 +244,10 @@
       "path": "schemas/inline_code_documenter_result_schema_v0_1.json",
       "bytes": 1111,
       "sha256": "f225203fc12c8b4a64d856b88e35def7fb1b2b0c3fb99ff6ca777d5320e46840"
-    },
-    {
-      "path": "verification/empty-boat-v18-result.json",
-      "bytes": 8794,
-      "sha256": "e6ee2f130a553b87e8078f7eee139b20987212b292afcc9375b22527ce19dcf0"
-    },
-    {
-      "path": "verification/empty-boat-v21-result.json",
-      "bytes": 8753,
-      "sha256": "c88b25bf5787993b544db220de7d4c9bd73e9f32fbec71030b7a85f56be44794"
-    },
-    {
-      "path": "verification/solid-snake-local-review-v1.json",
-      "bytes": 2135,
-      "sha256": "e9fdea976508d79530ff6e5b2a3ee9c08c9ee4a82cfd58565a34d44714fb1080"
     }
   ],
   "promotion": "shared-runtime-available; production promotion remains owner-authorized",
-  "bundle_hashes_refreshed_at_utc": "2026-12-17T02:46:34Z",
-  "historical_verification": {
-    "gate_result": "verification/empty-boat-v21-result.json",
-    "solid_snake_review": "verification/solid-snake-local-review-v1.json",
-    "decision": "no_blocking_defect_found",
-    "sdlc_lanes": 6,
-    "blocking_findings": 0,
-    "unresolved_findings": 0,
-    "focused_production_tests": "93 passed",
-    "focused_fixture_tests": "9 passed",
-    "static_smoke": "pass",
-    "fail_closed_smoke": "pass"
-  },
+  "bundle_hashes_refreshed_at_utc": "2026-12-17T02:53:43Z",
   "current_verification": {
     "status": "pending_full_gate",
     "focused_validation": "Memory Fabric candidate suite: 1167 passed, 5 skipped, 11 subtests passed. Red-Team Gate candidate suite: 70 passed, 24 subtests passed; source-page coverage and Python compilation passed.",
