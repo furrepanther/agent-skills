@@ -2965,8 +2965,32 @@ def _common_mcp_memory_call(tool: str, payload: dict[str, Any]) -> dict[str, Any
             ) from exc
 
 
+def gateway_upstream_is_ready(upstream: dict[str, Any], *, expected_name: str) -> bool:
+    """Validate the current gateway readiness contract without identity drift.
+
+    Newer gateway responses expose ``status=ok`` and ``tool_count`` but omit
+    the older optional ``connected`` boolean. Accept that shape only when the
+    expected upstream is exact, status is healthy, and at least one tool is
+    advertised. An explicit false or malformed ``connected`` value remains a
+    hard failure even if the status fields claim success.
+    """
+    if upstream.get("name") != expected_name:
+        return False
+    if upstream.get("connected") is True:
+        return True
+    if "connected" in upstream:
+        return False
+    tool_count = upstream.get("tool_count")
+    return (
+        upstream.get("status") == "ok"
+        and isinstance(tool_count, int)
+        and not isinstance(tool_count, bool)
+        and tool_count > 0
+    )
+
+
 def _refresh_memory_gateway_session() -> None:
-    """Prove the required Memory Fabric upstream is connected before replay."""
+    """Prove the required Memory Fabric upstream is ready before replay."""
     global _COMMON_MCP_CLIENT
     with _COMMON_MCP_CLIENT_LOCK:
         client: Any | None = None
@@ -2995,9 +3019,11 @@ def _refresh_memory_gateway_session() -> None:
                 if isinstance(item, dict)
                 and item.get("name") == "antigravity_local"
             ] if isinstance(upstreams, list) else []
-            if len(matching) != 1 or matching[0].get("connected") is not True:
+            if len(matching) != 1 or not gateway_upstream_is_ready(
+                matching[0], expected_name="antigravity_local"
+            ):
                 raise RuntimeError(
-                    "required antigravity_local upstream is not connected"
+                    "required antigravity_local upstream is not ready"
                 )
         except Exception as exc:
             if _COMMON_MCP_CLIENT is client:
