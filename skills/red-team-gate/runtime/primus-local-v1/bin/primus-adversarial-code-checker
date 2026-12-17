@@ -19,6 +19,7 @@ from primus_inference_mode import (
 )
 from reviewer_prompt_contract import checker_prompt_contract_defects
 from source_page_contract import (
+    MAX_REVIEW_PACKET_BYTES,
     MAX_SAFE_LOCAL_REVIEW_REQUEST_BYTES,
     SOURCE_REVIEW_PAGE_MAX_BYTES,
     SOURCE_REVIEW_PAGE_SCHEMA,
@@ -54,7 +55,7 @@ DEFAULT_SCHEMA = RUNTIME_ROOT / "schemas" / "adversarial_code_checker_result_sch
 DEFAULT_COMPACT_REQUEST_PROMPT = RUNTIME_ROOT / "prompts" / "adversarial_code_checker_compact_retry_prompt_v1.md"
 DEFAULT_LARGE_ENVELOPE_PROMPT = RUNTIME_ROOT / "prompts" / "adversarial_code_checker_large_envelope_prompt_v1.md"
 DEFAULT_COMPACT_REQUEST_SCHEMA = RUNTIME_ROOT / "schemas" / "adversarial_code_checker_compact_retry_schema_v1.json"
-DEFAULT_MAX_PACKET_BYTES = 65536
+DEFAULT_MAX_PACKET_BYTES = MAX_REVIEW_PACKET_BYTES
 DEFAULT_MAX_REVIEW_CHARS = 12000
 HARD_MAX_REVIEW_CHARS = 56000
 # A three-byte prefix is metadata-like rather than useful source evidence.
@@ -463,7 +464,14 @@ def normalize_input(raw: dict[str, Any], source_path: Path) -> dict[str, Any]:
     }
     if "SOURCE_ARTIFACTS" in raw or "source_artifacts" in raw:
         normalized["SOURCE_ARTIFACTS"] = get("SOURCE_ARTIFACTS", "source_artifacts")
-    for key in ("SOURCE_PAGES", "SOURCE_FILE_SAMPLES", "SOURCE_DELIVERY", "GATE_EXECUTION_EVIDENCE"):
+    for key in (
+        "SOURCE_PAGES",
+        "SOURCE_FILE_SAMPLES",
+        "SOURCE_DELIVERY",
+        "GATE_EXECUTION_EVIDENCE",
+        "SDLC_REVIEW_EVIDENCE",
+        "GRUMPY_PAGE_REVIEW_EVIDENCE",
+    ):
         if key in raw:
             normalized[key] = raw[key]
     return normalized

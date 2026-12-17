@@ -31,6 +31,9 @@ def targeted_repair_reason():
         "verified_source_page_scope_only_block": lambda _result, packet: packet.get(
             "verified_scope_only", False
         ),
+        "verified_source_page_review_scope": lambda packet: (
+            {"verified": True} if packet.get("verified_page_scope", False) else None
+        ),
         "pointer_only_evidence_block": lambda _result, _packet: False,
         "packet_evidence_defects": lambda _packet: False,
     }
@@ -104,3 +107,10 @@ def test_verified_page_scope_only_block_remains_resolved_by_page_contract():
     result = review_result(status="ambiguous")
 
     assert targeted_repair_reason()(result, "", {"verified_scope_only": True}, 0) == ""
+
+
+@pytest.mark.parametrize("status", ["ambiguous", "missing_evidence"])
+def test_semantic_uncertainty_on_verified_single_page_is_not_retried_as_transport(status):
+    result = review_result(status=status)
+
+    assert targeted_repair_reason()(result, "", {"verified_page_scope": True}, 0) == ""

@@ -120,7 +120,10 @@ old receipt is not a substitute for proving which lanes ran:
 3. **Grumpy final:** after all SDLC and Solid Snake findings are dispositioned,
    run the deterministic Grumpy prefilter and the local-router Grumpy review as
    the final hostile lane. Grumpy must receive the complete findings and route
-   receipts from the preceding lanes.
+   receipts from the preceding lanes. For pointer-backed multi-page source,
+   deliver each exact source page together with that page's SDLC findings to a
+   separate Grumpy page review before final synthesis; only then may the final
+   request use a complete, count- and digest-checked handoff ledger.
 4. **Inline documentation:** run the configured documentation pass whenever
    the packet contains code-like files; record its result separately from the
    adversarial review lanes.
@@ -200,8 +203,10 @@ the owning policy and in dated observations only.
   `require_temporary_evidence_pointer=true` also forces pointer storage. A
   verified pointer proves archival storage and retention only; it does not
   hydrate bytes into a model request. Supply complete changed hunks in
-  `DIFF_OR_FILES`, or complete inline source in `SOURCE_ARTIFACTS` when it fits.
-  The wrapper keeps the 12,000-character default and can retry once at its
+  `DIFF_OR_FILES`, complete inline source in `SOURCE_ARTIFACTS` when it fits,
+  or an explicitly verified source-page request series that carries exact
+  source bytes in each child packet. A pointer alone never counts as reviewer
+  access. The wrapper keeps the 12,000-character default and can retry once at its
   validated 56,000-character lossless ceiling. If complete reviewer-visible
   content still cannot fit, the gate fails closed. For inline source, draft one
   full UTF-8 content value and matching `file_sha256_full` per changed path.
@@ -388,14 +393,17 @@ peer review lane only when cross-system impact requires it.
    evidence and a proof test; `reject` requires the incompatibility or losing
    tradeoff; `unknown` is a blocking discovery item and must not be treated as
    compatible.
-5. Build one compact, complete evidence packet under the lane ceiling. The
+5. Build compact, complete evidence packets under the lane ceiling. The
    approved temporary Memory-Fabric pointer is archival and recovery support;
    it does not hydrate bytes into a model request or let a reviewer dereference
-   them. The one compact index must therefore carry all decision-relevant
-   evidence inline, with full body lengths and digests verifiable. Never split a
-   structured file entry into fragments or replace source bytes with a pointer,
-   path, or digest. If complete reviewer-visible content cannot fit the
-   validated ceiling, return `insufficient_evidence` and block promotion.
+   them. Each individual request must therefore carry the exact bytes required
+   for its review, with full body lengths and digests verifiable. Never split a
+   structured file entry into unverified fragments or replace source bytes with
+   a pointer, path, or digest. Large source may use a complete, ordered series
+   of digest-verified page requests; its final synthesis may rely on typed page
+   and finding receipts only after every page has been reviewed. If complete
+   reviewer-visible content cannot fit the validated ceiling, return
+   `insufficient_evidence` and block promotion.
     Source pages must also pass the exact serialized checker request-size
     preflight under the shared local-router envelope. A
     `request_envelope_too_large` result means source delivery is incomplete;
@@ -429,22 +437,28 @@ peer review lane only when cross-system impact requires it.
    plus full 64-character artifact digests in the compact evidence text when applicable, using an unambiguous
    field such as `file_sha256_full`; wrapper-generated shortened display
    digests do not replace them.
-   When independent verification of source artifacts is part of the acceptance
-   criteria, provide complete bytes in `SOURCE_ARTIFACTS` when they fit the
-   reviewer lane budget. For larger source, store complete bytes and full file
-   digests in pointer-backed `FULL_ARTIFACTS` for archival integrity, and also
-   provide the complete diff hunks needed for review in `DIFF_OR_FILES`.
-   Preserve the typed transport attestation in compact Grumpy handoffs:
-   `transport=pointer_backed_complete_bytes`, `complete_bytes_stored=true`,
-   and `inline_bytes_in_lane=false`, alongside the verified exact pointer and
-   atomic index. A pointer is not a reviewer retrieval path: only inline
-   `SOURCE_ARTIFACTS` or complete diff/content bodies in `DIFF_OR_FILES` count
-   as visible review material. Producer-side storage, hashes, and transport
-   attestation alone do not prove reviewer access. If the content needed for
-   the decision is unavailable or the exact visible diff cannot fit the bounded
-   ceiling, return `insufficient_evidence` and block promotion. Never accept a
-   no-block result that marks required evidence inaccessible or a requirement
-   missing evidence.
+    When independent verification of source artifacts is part of the acceptance
+    criteria, provide complete bytes in `SOURCE_ARTIFACTS` when they fit the
+    reviewer lane budget. For larger source, store complete bytes and full file
+    digests in pointer-backed `FULL_ARTIFACTS` for archival integrity, and also
+    provide the complete diff hunks needed for review in `DIFF_OR_FILES`.
+    Preserve the typed transport attestation in compact Grumpy handoffs:
+    `transport=pointer_backed_complete_bytes`, `complete_bytes_stored=true`,
+    and `inline_bytes_in_lane=false`, alongside the verified exact pointer and
+    atomic index. A pointer or digest alone is not reviewer access. For a
+    pointer-backed source-page review, however, the wrapper may deliver every
+    exact verified page as bytes in a separate Grumpy request, together with
+    the SDLC findings for that same page. The final Grumpy synthesis may then
+    use page results and a complete handoff ledger only if all pages parsed,
+    every local route receipt is valid and page-aligned, and the SDLC finding
+    counts and full digests reconcile. Counts or hashes alone never substitute
+    for the bytes delivered to those page reviews. The final request may compact
+    SDLC finding bodies only when its `finding_handoff.complete` receipt proves
+    that every lane finding was sent to the matching source-page review and the
+    total count matches the page ledger. If the page series or exact
+    visible diff is incomplete, return `insufficient_evidence` and block
+    promotion. Never accept a no-block result that marks required evidence
+    inaccessible or a requirement missing evidence.
    Preserve each local-router route receipt with its lane and chunk identity in
    Grumpy's `SDLC_REVIEW_EVIDENCE` through every compaction stage. Missing or
    invalid receipts fail closed; if the complete receipt ledger cannot fit the

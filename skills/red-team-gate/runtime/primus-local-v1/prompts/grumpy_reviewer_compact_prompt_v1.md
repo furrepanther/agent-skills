@@ -22,6 +22,26 @@ complete UTF-8 source payload. Inspect those bytes, and require its
 path/digest index without `SOURCE_ARTIFACTS` is not source delivery; if the
 source-delivery attestation is missing or inconsistent, return
 `insufficient_evidence` rather than a no-block result.
+When `review_packet.GRUMPY_PAGE_REVIEW_EVIDENCE` is present, it records separate
+Grumpy requests that each received one exact, digest-verified source page as
+bytes. Verify that its page sequence is complete, its page-plan digest points to
+`GATE_EXECUTION_EVIDENCE.source_page_review_plan`, every page has a parsed result,
+and every dispatch receipt is local, verified, and page-aligned. Use the complete
+page-indexed findings, requirement statuses, test gaps, and route ledger in the
+final synthesis. This receipt-backed page series is reviewer-visible source
+coverage; do not demand that all page bytes be duplicated into the final request.
+An incomplete page series or invalid receipt is `insufficient_evidence`.
+The SDLC finding bodies may be compacted out of this final synthesis only when
+`SDLC_REVIEW_EVIDENCE.finding_handoff.complete=true`, every listed lane has a
+`reviewer_finding_handoff` manifest, and its total `finding_count` equals both
+the page evidence's expected and delivered SDLC finding counts. Every page row
+must say `sdlc_handoff_complete=true` and carry a full SDLC findings digest.
+`finding_handoff.page_receipts.pages` must match the page evidence by page index,
+finding count, findings digest, and input-packet digest.
+These counts and digests are receipts for findings already sent with that page
+to its Grumpy source-page request; counts or hashes alone never substitute for
+the source bytes or the page-scoped review. If any handoff check is incomplete,
+inconsistent, or missing, return `insufficient_evidence`.
 Always include `acceptance_coverage` and `adversarial_checks_performed` in the
 JSON, even for `block` or `insufficient_evidence`. The latter object must
 contain every one of these exact keys: `requirements_coverage`,
