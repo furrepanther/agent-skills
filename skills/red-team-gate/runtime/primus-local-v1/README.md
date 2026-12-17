@@ -48,8 +48,10 @@ and it does not promote or modify that unfinished research project.
   tools. It uses `memory_delete` when present; if the healthy upstream omits
   that tool, it uses the exact local `/memory/delete` route with MCP exact
   readback verification. Delete requests have a longer response wait than
-  reads. A timeout is treated as an ambiguous mutation: never replay it
-  blindly; recheck exact record state and resume from the verified manifest.
+  reads. A queued receipt is asynchronous, not a completed deletion: exact
+  absence resolves it, while a still-present `pending_delete` record stops
+  cleanup without replay. A timeout or contradictory receipt is reconciled by
+  exact identity; never replay blindly, and resume from the verified manifest.
 - Targeted repair may rebuild an affected lane from the authoritative packet,
   but it may not weaken a finding or retry an unchanged packet.
 - Temporary generated configuration and review material belongs under `/tmp`;

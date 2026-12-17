@@ -3130,7 +3130,7 @@ def _delete_temporary_evidence_record(
     *,
     mcp_delete_available: bool,
 ) -> dict[str, Any]:
-    """Delete one already-verified temporary record and require a receipt."""
+    """Delete one verified temporary record, reconciling async/ambiguous outcomes."""
     payload = {
         "memory_id": memory_id,
         "entry_id": entry_id,
@@ -3139,7 +3139,15 @@ def _delete_temporary_evidence_record(
         "origin_tool": "primus-general-code-review",
     }
     if mcp_delete_available:
-        response = _common_mcp_memory_call("memory_delete", payload)
+        try:
+            response = _common_mcp_memory_call("memory_delete", payload)
+        except Exception as exc:
+            return _reconcile_temporary_delete_outcome(
+                memory_id,
+                entry_id,
+                response_summary={"transport_error": type(exc).__name__},
+                cause="MCP delete transport error",
+            )
     else:
         # This fallback is reached only after exact gateway capability
         # discovery proves memory_delete is absent. The caller has already
@@ -3152,16 +3160,64 @@ def _delete_temporary_evidence_record(
                 timeout_s=MEMORY_DELETE_API_TIMEOUT_S,
             )
         except RuntimeError as exc:
-            if "TimeoutError" in str(exc) or "timed out" in str(exc).lower():
-                raise RuntimeError(
-                    "Memory Fabric delete outcome is ambiguous for exact record "
-                    f"{memory_id}; reconcile exact presence before any retry"
-                ) from exc
-            raise
+            return _reconcile_temporary_delete_outcome(
+                memory_id,
+                entry_id,
+                response_summary={"transport_error": type(exc).__name__},
+                cause="Memory API delete transport error",
+            )
     result = response.get("result") if isinstance(response.get("result"), dict) else response
     if result.get("deleted") is not True or result.get("found") is not True:
-        raise RuntimeError(f"Memory Fabric cleanup did not delete {memory_id}")
+        summary = {
+            key: result.get(key)
+            for key in ("status", "queued", "queue_id", "found", "deleted")
+            if key in result
+        }
+        return _reconcile_temporary_delete_outcome(
+            memory_id,
+            entry_id,
+            response_summary=summary,
+            cause="delete response did not confirm immediate deletion",
+        )
     return result
+
+
+def _reconcile_temporary_delete_outcome(
+    memory_id: str,
+    entry_id: str,
+    *,
+    response_summary: dict[str, Any],
+    cause: str,
+) -> dict[str, Any]:
+    """Resolve a delete receipt by exact identity and never replay an uncertain write."""
+    queue_id = response_summary.get("queue_id")
+    try:
+        record = _memory_exact_result(memory_id, lookup_query=entry_id)
+    except RuntimeError as exc:
+        if "did not find" in str(exc).lower():
+            return {
+                "exact_absence_verified": True,
+                "reconciled_after": cause,
+                "response_summary": response_summary,
+            }
+        raise RuntimeError(
+            f"Memory Fabric delete for {memory_id} was not acknowledged and exact "
+            f"readback could not reconcile it; do not replay; cause={cause}; "
+            f"queue_id={queue_id or 'unknown'}; readback={str(exc)[:400]}"
+        ) from exc
+
+    write_state = str(record.get("write_state") or "unknown")
+    if response_summary.get("queued") is True or write_state == "pending_delete":
+        raise RuntimeError(
+            f"Memory Fabric delete for {memory_id} is queued/pending, not complete; "
+            f"queue_id={queue_id or 'unknown'}; write_state={write_state}; "
+            "exact record remains present, so no retry was issued"
+        )
+    raise RuntimeError(
+        f"Memory Fabric delete for {memory_id} was not acknowledged and exact "
+        f"readback still finds the record; write_state={write_state}; "
+        f"queue_id={queue_id or 'unknown'}; response={response_summary}; no retry issued"
+    )
 
 
 def _nested_memory_value(value: Any, keys: tuple[str, ...]) -> str:

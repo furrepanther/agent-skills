@@ -148,11 +148,96 @@ def test_rest_delete_fallback_uses_exact_identity_and_requires_receipt(monkeypat
     ]
 
 
-def test_rest_delete_fallback_rejects_missing_or_queued_result(monkeypatch):
+def test_queued_delete_reconciles_success_when_exact_id_is_absent(monkeypatch):
     monkeypatch.setattr(
-        module, "_memory_api_json", lambda *_args, **_kwargs: {"queued": True, "found": True}
+        module,
+        "_memory_api_json",
+        lambda *_args, **_kwargs: {
+            "status": "queued",
+            "queued": True,
+            "queue_id": 73,
+            "found": True,
+            "deleted": False,
+        },
     )
-    with pytest.raises(RuntimeError, match="did not delete"):
+    monkeypatch.setattr(
+        module,
+        "_memory_exact_result",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("Memory Fabric exact verification did not find exact id")
+        ),
+    )
+    result = module._delete_temporary_evidence_record(
+        "lg-temporary-exact-id", "lg-temporary-exact-id", mcp_delete_available=False
+    )
+    assert result["exact_absence_verified"] is True
+    assert result["response_summary"]["queue_id"] == 73
+
+
+def test_queued_delete_still_present_is_not_replayed(monkeypatch):
+    delete_calls = []
+    exact_calls = []
+
+    def api_call(path, payload, *, timeout_s=None):
+        delete_calls.append((path, payload["memory_id"], timeout_s))
+        return {
+            "status": "queued",
+            "queued": True,
+            "queue_id": 74,
+            "found": True,
+            "deleted": False,
+        }
+
+    def exact(memory_id, *, lookup_query=""):
+        exact_calls.append((memory_id, lookup_query))
+        return {"memory_id": memory_id, "entry_id": lookup_query, "write_state": "pending_delete"}
+
+    monkeypatch.setattr(module, "_memory_api_json", api_call)
+    monkeypatch.setattr(module, "_memory_exact_result", exact)
+    with pytest.raises(RuntimeError, match="queued/pending.*queue_id=74.*no retry"):
+        module._delete_temporary_evidence_record(
+            "lg-temporary-exact-id", "lg-temporary-exact-id", mcp_delete_available=False
+        )
+    assert len(delete_calls) == 1
+    assert exact_calls == [("lg-temporary-exact-id", "lg-temporary-exact-id")]
+
+
+def test_non_success_delete_response_is_reconciled_by_exact_absence(monkeypatch):
+    monkeypatch.setattr(
+        module,
+        "_memory_api_json",
+        lambda *_args, **_kwargs: {
+            "status": "missing", "queued": False, "found": False, "deleted": False
+        },
+    )
+    monkeypatch.setattr(
+        module,
+        "_memory_exact_result",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("Memory Fabric exact verification did not find exact id")
+        ),
+    )
+    result = module._delete_temporary_evidence_record(
+        "lg-temporary-exact-id", "lg-temporary-exact-id", mcp_delete_available=False
+    )
+    assert result["exact_absence_verified"] is True
+    assert result["response_summary"]["status"] == "missing"
+
+
+def test_non_success_delete_response_with_record_still_present_fails_closed(monkeypatch):
+    monkeypatch.setattr(
+        module,
+        "_memory_api_json",
+        lambda *_args, **_kwargs: {
+            "status": "forbidden", "queued": False, "found": True, "deleted": False
+        },
+    )
+    monkeypatch.setattr(
+        module,
+        "_memory_exact_result",
+        lambda *_args, **_kwargs: {"write_state": "complete"},
+    )
+    with pytest.raises(RuntimeError, match="exact readback still finds the record.*no retry"):
         module._delete_temporary_evidence_record(
             "lg-temporary-exact-id", "lg-temporary-exact-id", mcp_delete_available=False
         )
@@ -340,7 +425,29 @@ def test_partial_cleanup_skips_exactly_absent_child_and_deletes_remaining(monkey
     assert completed == [absent_id, present_id]
 
 
-def test_rest_delete_timeout_is_reported_as_ambiguous_and_not_replayed(monkeypatch):
+def test_rest_delete_timeout_pending_exact_record_is_not_replayed(monkeypatch):
+    calls = []
+    exact_calls = []
+
+    def api_timeout(path, _payload, *, timeout_s=None):
+        calls.append((path, timeout_s))
+        raise RuntimeError("Memory Fabric /memory/delete failed: TimeoutError: timed out")
+
+    def exact(memory_id, *, lookup_query=""):
+        exact_calls.append((memory_id, lookup_query))
+        return {"memory_id": memory_id, "write_state": "pending_delete"}
+
+    monkeypatch.setattr(module, "_memory_api_json", api_timeout)
+    monkeypatch.setattr(module, "_memory_exact_result", exact)
+    with pytest.raises(RuntimeError, match="queued/pending.*no retry"):
+        module._delete_temporary_evidence_record(
+            "lg-temporary-exact-id", "lg-temporary-exact-id", mcp_delete_available=False
+        )
+    assert calls == [("/memory/delete", module.MEMORY_DELETE_API_TIMEOUT_S)]
+    assert exact_calls == [("lg-temporary-exact-id", "lg-temporary-exact-id")]
+
+
+def test_rest_delete_timeout_is_resolved_by_exact_absence(monkeypatch):
     calls = []
 
     def api_timeout(path, _payload, *, timeout_s=None):
@@ -348,9 +455,16 @@ def test_rest_delete_timeout_is_reported_as_ambiguous_and_not_replayed(monkeypat
         raise RuntimeError("Memory Fabric /memory/delete failed: TimeoutError: timed out")
 
     monkeypatch.setattr(module, "_memory_api_json", api_timeout)
-    with pytest.raises(RuntimeError, match="outcome is ambiguous.*reconcile exact presence"):
-        module._delete_temporary_evidence_record(
-            "lg-temporary-exact-id", "lg-temporary-exact-id", mcp_delete_available=False
-        )
+    monkeypatch.setattr(
+        module,
+        "_memory_exact_result",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("Memory Fabric exact verification did not find exact id")
+        ),
+    )
+    result = module._delete_temporary_evidence_record(
+        "lg-temporary-exact-id", "lg-temporary-exact-id", mcp_delete_available=False
+    )
+    assert result["exact_absence_verified"] is True
     assert calls == [("/memory/delete", module.MEMORY_DELETE_API_TIMEOUT_S)]
 
