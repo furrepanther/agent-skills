@@ -1,0 +1,35 @@
+"""Fail-closed checks for the checker prompt/schema output contract."""
+
+from __future__ import annotations
+
+
+REQUIRED_CHECKER_PROMPT_MARKERS = (
+    "requirements_extracted",
+    "test_assertions_extracted",
+    "acceptance_coverage",
+    "requirement_id",
+    "covered_by_tests",
+    "missing_evidence",
+    "ambiguous",
+)
+
+FORBIDDEN_CHECKER_PROMPT_TEXT = (
+    "output exactly these top-level keys for block/insufficient evidence",
+    "for no-block, also include compact acceptance_coverage",
+)
+
+
+def checker_prompt_contract_defects(prompt: str) -> list[str]:
+    """Return defects that could make a lane omit canonical reviewer fields."""
+    normalized = " ".join(str(prompt).casefold().replace("`", "").split())
+    defects = [
+        f"missing required output-contract marker {marker!r}"
+        for marker in REQUIRED_CHECKER_PROMPT_MARKERS
+        if marker.casefold() not in normalized
+    ]
+    defects.extend(
+        f"contains obsolete conflicting instruction {phrase!r}"
+        for phrase in FORBIDDEN_CHECKER_PROMPT_TEXT
+        if phrase in normalized
+    )
+    return defects
