@@ -814,6 +814,12 @@ def collect_review_evidence(router_base_url: str) -> dict[str, Any]:
     queue_payload = queue_probe.get("payload") if isinstance(queue_probe.get("payload"), dict) else {}
     state = queue_payload.get("state") if isinstance(queue_payload.get("state"), dict) else {}
     worker_slots = queue_payload.get("worker_slots") if isinstance(queue_payload.get("worker_slots"), dict) else {}
+    lease_diagnostics = (
+        queue_payload.get("lease_diagnostics")
+        if isinstance(queue_payload.get("lease_diagnostics"), dict)
+        else {}
+    )
+    leases = lease_diagnostics.get("leases") if isinstance(lease_diagnostics.get("leases"), list) else []
     limits = queue_payload.get("limits") if isinstance(queue_payload.get("limits"), dict) else {}
     slots_payload = slots_probe.get("payload") if isinstance(slots_probe.get("payload"), list) else []
     metrics = metrics_probe.get("values") if isinstance(metrics_probe.get("values"), dict) else {}
@@ -835,6 +841,30 @@ def collect_review_evidence(router_base_url: str) -> dict[str, Any]:
         "queued_background": _safe_int(state.get("queued_background")),
         "total_admitted": _safe_int(state.get("total_admitted")),
         "total_released": _safe_int(state.get("total_released")),
+        "tracked_active_leases": _safe_int(state.get("tracked_active_leases")),
+        "lease_diagnostics_ok": (
+            bool(queue_probe.get("ok"))
+            and isinstance(lease_diagnostics.get("active_count"), int)
+            and not isinstance(lease_diagnostics.get("active_count"), bool)
+            and isinstance(lease_diagnostics.get("leases"), list)
+            and lease_diagnostics.get("active_count") == len(leases)
+        ),
+        "lease_active_count": _safe_int(lease_diagnostics.get("active_count")),
+        "lease_worker_tasks_live": sum(
+            1
+            for lease in leases
+            if isinstance(lease, dict)
+            and lease.get("released") is not True
+            and lease.get("worker_task_alive") is True
+        ),
+        "lease_orphaned_count": sum(
+            1
+            for lease in leases
+            if isinstance(lease, dict)
+            and lease.get("released") is False
+            and lease.get("owner_task_done") is True
+            and lease.get("worker_task_alive") is False
+        ),
         "worker_busy": _safe_int(worker_slots.get("busy")),
         "worker_total": _safe_int(worker_slots.get("total")),
         "slot_busy": sum(1 for slot in slots_payload if isinstance(slot, dict) and slot.get("is_processing")),
@@ -953,6 +983,18 @@ def _capacity_wait_signature(evidence: dict[str, Any]) -> tuple[Any, ...]:
         _safe_int(evidence.get("user_max_in_flight")),
         _safe_int(evidence.get("queued_global")),
         _safe_int(evidence.get("queued_user")),
+        _safe_int(evidence.get("total_admitted")),
+        _safe_int(evidence.get("total_released")),
+        _safe_int(evidence.get("worker_busy")),
+        _safe_int(evidence.get("worker_total")),
+        _safe_int(evidence.get("slot_busy")),
+        _safe_int(evidence.get("slot_total")),
+        bool(evidence.get("lease_diagnostics_ok")),
+        _safe_int(evidence.get("lease_active_count")),
+        _safe_int(evidence.get("lease_worker_tasks_live")),
+        _safe_int(evidence.get("lease_orphaned_count")),
+        _safe_int(evidence.get("requests_processing")),
+        _safe_int(evidence.get("requests_deferred")),
     )
 
 
@@ -992,7 +1034,13 @@ def _local_capacity_available(evidence: dict[str, Any]) -> bool:
 
 
 def _capacity_ledger_is_inconsistent(evidence: dict[str, Any]) -> bool:
-    """Detect an impossible full-queue/idle-worker state from both sources."""
+    """Detect a full queue held by confirmed abandoned leases.
+
+    Queue admission and worker-slot telemetry are separate snapshots. A live
+    worker task can be between router admission and backend slot assignment, so
+    idle slots alone do not prove a broken ledger. Only explicit lease
+    diagnostics showing every resident lease abandoned make that conclusion.
+    """
     resident_slots = _safe_int(evidence.get("resident_slots"))
     if not (bool(evidence.get("queue_ok")) and resident_slots > 0):
         return False
@@ -1000,13 +1048,20 @@ def _capacity_ledger_is_inconsistent(evidence: dict[str, Any]) -> bool:
         return False
     if _safe_int(evidence.get("queued_global")) <= 0:
         return False
-    # Require both independently observed worker views before treating the
-    # mismatch as conclusive.  Missing slot telemetry is not an inconsistency.
+    # A pending worker request is normal during backend dispatch. Require a
+    # complete lease snapshot and explicit terminal ownership evidence before
+    # classifying idle workers as a stuck capacity ledger.
     return (
         _safe_int(evidence.get("worker_total")) >= resident_slots
         and _safe_int(evidence.get("slot_total")) >= resident_slots
         and _safe_int(evidence.get("worker_busy")) == 0
         and _safe_int(evidence.get("slot_busy")) == 0
+        and bool(evidence.get("lease_diagnostics_ok"))
+        and _safe_int(evidence.get("lease_active_count")) >= resident_slots
+        and _safe_int(evidence.get("tracked_active_leases")) == _safe_int(evidence.get("lease_active_count"))
+        and _safe_int(evidence.get("active_global")) == _safe_int(evidence.get("lease_active_count"))
+        and _safe_int(evidence.get("lease_worker_tasks_live")) == 0
+        and _safe_int(evidence.get("lease_orphaned_count")) >= resident_slots
     )
 
 
@@ -1031,7 +1086,13 @@ def wait_for_local_capacity(router_base_url: str, evidence_poll_s: float) -> dic
                 f"queue={int(bool(current.get('queue_ok')))} "
                 f"active={_safe_int(current.get('active_global'))}/{_safe_int(current.get('resident_slots'))} "
                 f"user={_safe_int(current.get('active_user'))}/{_safe_int(current.get('user_max_in_flight'))} "
-                f"queued={_safe_int(current.get('queued_global'))}/{_safe_int(current.get('queued_user'))}",
+                f"queued={_safe_int(current.get('queued_global'))}/{_safe_int(current.get('queued_user'))} "
+                f"workers={_safe_int(current.get('worker_busy'))}/{_safe_int(current.get('worker_total'))} "
+                f"slots={_safe_int(current.get('slot_busy'))}/{_safe_int(current.get('slot_total'))} "
+                f"lease_diag={int(bool(current.get('lease_diagnostics_ok')))} "
+                f"leases={_safe_int(current.get('lease_active_count'))} "
+                f"worker_pending={_safe_int(current.get('lease_worker_tasks_live'))} "
+                f"abandoned={_safe_int(current.get('lease_orphaned_count'))}",
                 file=sys.stderr,
             )
             previous_signature = signature
@@ -1059,8 +1120,8 @@ def wait_for_local_capacity(router_base_url: str, evidence_poll_s: float) -> dic
                             "observations": observations,
                             "capacity_required": True,
                             "explanation": (
-                                "queue ledger reports all resident slots active with queued work, "
-                                "while both worker and slot telemetry report every observed slot idle"
+                                "all resident slots are held by unreleased leases whose owner and worker tasks "
+                                "are both confirmed finished, while worker and slot telemetry report idle"
                             ),
                         },
                     )

@@ -51,8 +51,23 @@ def test_progress_collection_uses_router_metrics_and_real_slot_fields(monkeypatc
                 "status": 200,
                 "payload": {
                     "limits": {"resident_slots": 4, "user_max_in_flight": 4},
-                    "state": {"active_global": 1, "active_user": 1, "total_admitted": 5},
+                    "state": {
+                        "active_global": 1,
+                        "active_user": 1,
+                        "tracked_active_leases": 1,
+                        "total_admitted": 5,
+                    },
                     "worker_slots": {"busy": 1, "total": 4},
+                    "lease_diagnostics": {
+                        "active_count": 1,
+                        "leases": [
+                            {
+                                "released": False,
+                                "owner_task_done": False,
+                                "worker_task_alive": True,
+                            }
+                        ],
+                    },
                 },
             }
         if url.endswith("/slots"):
@@ -74,9 +89,57 @@ def test_progress_collection_uses_router_metrics_and_real_slot_fields(monkeypatc
 
     assert metric_urls == ["http://127.0.0.1:11888/metrics"]
     assert evidence["metrics_ok"] is True
+    assert evidence["lease_diagnostics_ok"] is True
+    assert evidence["lease_active_count"] == evidence["tracked_active_leases"] == 1
+    assert evidence["lease_worker_tasks_live"] == 1
+    assert evidence["lease_orphaned_count"] == 0
     assert evidence["slot_progress"] == [
         {"id": 2, "id_task": 0, "is_processing": True, "n_prompt_tokens_processed": 317, "n_decoded": 0}
     ]
+
+
+def _full_idle_capacity_evidence() -> dict:
+    return {
+        "queue_ok": True,
+        "resident_slots": 4,
+        "active_global": 4,
+        "queued_global": 1,
+        "worker_total": 4,
+        "worker_busy": 0,
+        "slot_total": 4,
+        "slot_busy": 0,
+        "lease_diagnostics_ok": True,
+        "lease_active_count": 4,
+        "tracked_active_leases": 4,
+    }
+
+
+def test_admitted_live_worker_requests_are_not_misclassified_as_broken_capacity():
+    evidence = _full_idle_capacity_evidence() | {
+        "lease_worker_tasks_live": 4,
+        "lease_orphaned_count": 0,
+    }
+
+    assert CHECKER._capacity_ledger_is_inconsistent(evidence) is False
+
+
+def test_capacity_mismatch_requires_explicitly_abandoned_leases():
+    evidence = _full_idle_capacity_evidence() | {
+        "lease_worker_tasks_live": 0,
+        "lease_orphaned_count": 4,
+    }
+
+    assert CHECKER._capacity_ledger_is_inconsistent(evidence) is True
+
+
+def test_missing_lease_diagnostics_never_prove_capacity_corruption():
+    evidence = _full_idle_capacity_evidence() | {
+        "lease_diagnostics_ok": False,
+        "lease_worker_tasks_live": 0,
+        "lease_orphaned_count": 0,
+    }
+
+    assert CHECKER._capacity_ledger_is_inconsistent(evidence) is False
 
 
 def test_newly_processing_slot_counts_as_progress_without_task_id():
