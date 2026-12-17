@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 from importlib.machinery import SourceFileLoader
 import contextlib
+import copy
 import io
 import json
 from pathlib import Path
@@ -350,6 +351,45 @@ def test_nonclear_status_rejects_no_block_decision():
     )
 
 
+def test_coerce_result_preserves_explicit_insufficient_evidence():
+    packet = _verified_source_page_packet()
+    original_reason = "The visible page cannot establish the complete decision."
+    base = _no_block_page_result()
+    cases = (
+        [],
+        [{
+            "id": "F1",
+            "severity": "Low",
+            "title": "Nonblocking reviewer note",
+            "description": "A conservative reviewer note remains unresolved.",
+            "file": "repo/fixture.py",
+            "line": 1,
+            "recommendation": "Retain the note for parent adjudication.",
+            "blocking": False,
+            "why_not_noise": "It records why the reviewer could not conclude.",
+        }],
+    )
+    for findings in cases:
+        model_result = copy.deepcopy(base)
+        model_result["merge_decision"] = {
+            "decision": "insufficient_evidence",
+            "reason": original_reason,
+            "confidence": "high",
+        }
+        model_result["findings"] = findings
+        result = checker.coerce_result(
+            model_result,
+            packet=packet,
+            packet_id="fixture-packet",
+            packet_hash="a" * 64,
+            route={"model_had_merge_decision": True, "route_evidence_verified": True},
+            finish_reason="stop",
+        )
+
+        assert result["merge_decision"]["decision"] == "insufficient_evidence"
+        assert result["merge_decision"]["reason"] == original_reason
+
+
 def policy_result():
     return {
         "merge_decision": {
@@ -496,6 +536,7 @@ def main() -> int:
     test_conflicting_duplicate_rows_keep_strictest_status()
     test_valid_clear_status_is_preserved()
     test_nonclear_status_rejects_no_block_decision()
+    test_coerce_result_preserves_explicit_insufficient_evidence()
     test_unresolved_gaps_risks_and_findings_reject_no_block()
     test_coerce_result_surfaces_unknown_status_as_blocking_gap()
     print("checker-requirement-status-fail-closed: pass")

@@ -2771,13 +2771,10 @@ def coerce_result(result: dict[str, Any], *, packet: dict[str, Any], packet_id: 
     if result["merge_decision"].get("decision") == "insufficient_evidence" and any(f.get("blocking") for f in result.get("findings", [])) and not evidence_incomplete:
         result["merge_decision"]["decision"] = "block"
         result["merge_decision"]["reason"] = "wrapper promoted missing decision to block because blocking findings remain"
-    model_had_merge_decision = bool(result.get("route_evidence", {}).get("model_had_merge_decision"))
-    if model_had_merge_decision and result["merge_decision"].get("decision") == "insufficient_evidence" and not result.get("findings"):
-        result["merge_decision"]["decision"] = "no_blocking_defect_found"
-        result["merge_decision"]["reason"] = "wrapper accepted model no-block because no findings remained after normalization"
-    if model_had_merge_decision and result["merge_decision"].get("decision") == "insufficient_evidence" and result.get("findings") and not any(f.get("blocking") for f in result.get("findings", [])):
-        result["merge_decision"]["decision"] = "no_blocking_defect_found"
-        result["merge_decision"]["reason"] = "wrapper accepted model no-block because only nonblocking findings remained"
+    # Preserve an explicit conservative model decision. Empty or nonblocking
+    # findings do not establish that evidence is complete; the parent page
+    # adjudicator may resolve page-scoped insufficiency only after validating
+    # the complete source-page receipt and aggregate coverage.
     if result.get("findings") and result["merge_decision"].get("decision") == "no_blocking_defect_found" and any(f.get("blocking") for f in result["findings"]):
         result["merge_decision"]["decision"] = "block"
     if result.get("findings") and result["merge_decision"].get("decision") == "block" and not any(f.get("blocking") for f in result["findings"]):
