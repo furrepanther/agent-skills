@@ -44,6 +44,12 @@ and it does not promote or modify that unfinished research project.
   `ANTIGRAVITY_MEMORY_API_URL`/`PRIMUS_MEMORY_API_URL` when supplied, otherwise
   `http://127.0.0.1:8001`; remote URLs and retired `18000`/`18001` defaults are
   rejected.
+- Temporary evidence cleanup discovers the connected upstream's advertised
+  tools. It uses `memory_delete` when present; if the healthy upstream omits
+  that tool, it uses the exact local `/memory/delete` route with MCP exact
+  readback verification. Delete requests have a longer response wait than
+  reads. A timeout is treated as an ambiguous mutation: never replay it
+  blindly; recheck exact record state and resume from the verified manifest.
 - Targeted repair may rebuild an affected lane from the authoritative packet,
   but it may not weaken a finding or retry an unchanged packet.
 - Temporary generated configuration and review material belongs under `/tmp`;

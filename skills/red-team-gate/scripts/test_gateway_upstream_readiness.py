@@ -117,8 +117,9 @@ def test_gateway_tool_discovery_detects_missing_memory_delete(monkeypatch):
 def test_rest_delete_fallback_uses_exact_identity_and_requires_receipt(monkeypatch):
     calls = []
 
-    def api_call(path, payload):
+    def api_call(path, payload, *, timeout_s=None):
         calls.append((path, dict(payload)))
+        assert timeout_s == module.MEMORY_DELETE_API_TIMEOUT_S
         return {"status": "ok", "found": True, "deleted": True}
 
     monkeypatch.setattr(module, "_memory_api_json", api_call)
@@ -203,4 +204,153 @@ def test_bounded_pointer_cleanup_uses_local_fallback_when_delete_tool_is_absent(
     deleted = module.purge_temporary_evidence_pointers([pointer], max_records=1)
     assert deleted == ["lg-temporary-exact-id"]
     assert routes == [("lg-temporary-exact-id", "lg-temporary-exact-id", False)]
+
+
+def test_bounded_pointer_cleanup_resumes_after_child_was_already_deleted(monkeypatch):
+    child = {
+        "memory_id": "lg-child-already-absent",
+        "entry_id": "lg-child-already-absent",
+        "chunk_index": 0,
+        "chunk_count": 2,
+        "chunk_content_sha256": "a" * 64,
+        "envelope_sha256": "b" * 64,
+        "parent_content_sha256": "c" * 64,
+        "parent_packet_sha256": "d" * 64,
+        "idempotency_key": "key-0",
+        "purge_after_utc": "2026-12-24T00:00:00Z",
+    }
+    pointer = {
+        "memory_id": "lg-temporary-manifest",
+        "entry_id": "lg-temporary-manifest",
+        "record_kind": "temporary_review_evidence",
+        "canonical": False,
+        "storage_format": module.TEMP_EVIDENCE_CHUNK_MANIFEST_SCHEMA,
+    }
+    refs_calls = []
+    deleted_roots = []
+    monkeypatch.setattr(
+        module,
+        "_verified_temporary_evidence_pointer_record",
+        lambda _pointer: ({}, {"storage_format": module.TEMP_EVIDENCE_CHUNK_MANIFEST_SCHEMA}, "d" * 64),
+    )
+    monkeypatch.setattr(
+        module,
+        "_chunked_temporary_evidence_child_refs",
+        lambda _pointer, *, verify_children: refs_calls.append(verify_children) or [child],
+    )
+    monkeypatch.setattr(module, "_common_mcp_advertises_memory_tool", lambda _name: False)
+    monkeypatch.setattr(
+        module,
+        "purge_partial_temporary_evidence",
+        lambda refs, **_kwargs: [ref["memory_id"] for ref in refs],
+    )
+    monkeypatch.setattr(
+        module,
+        "_delete_temporary_evidence_record",
+        lambda memory_id, _entry_id, **_kwargs: deleted_roots.append(memory_id)
+        or {"found": True, "deleted": True},
+    )
+    monkeypatch.setattr(
+        module,
+        "_memory_exact_result",
+        lambda _memory_id: (_ for _ in ()).throw(RuntimeError("exact lookup did not find id")),
+    )
+    completed = module.purge_temporary_evidence_pointers([pointer], max_records=2)
+    assert refs_calls == [False]
+    assert completed == [child["memory_id"], pointer["memory_id"]]
+    assert deleted_roots == [pointer["memory_id"]]
+
+
+def test_partial_cleanup_skips_exactly_absent_child_and_deletes_remaining(monkeypatch):
+    child_content = "source bytes"
+    child_digest = module._text_sha256(child_content)
+    envelope = {
+        "schema": module.TEMP_EVIDENCE_CHUNK_ENVELOPE_SCHEMA,
+        "content_encoding": "utf-8",
+        "temporary": True,
+        "canonical": False,
+        "retention_verified": True,
+        "record_kind": "temporary_review_evidence_chunk",
+        "storage_format": module.TEMP_EVIDENCE_CHUNK_MANIFEST_SCHEMA,
+        "purge_after_utc": "2026-12-24T00:00:00Z",
+        "parent_content_sha256": "c" * 64,
+        "parent_packet_sha256": "d" * 64,
+        "chunk_index": 1,
+        "chunk_count": 2,
+        "chunk_content_sha256": child_digest,
+        "idempotency_key": "d" * 64 + ":chunk:1:" + child_digest,
+        "content": child_content,
+    }
+    envelope_content = __import__("json").dumps(
+        envelope, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    envelope_digest = module._text_sha256(envelope_content)
+    absent_id = "lg-child-already-absent"
+    present_id = "lg-child-still-present"
+    references = [
+        {"memory_id": absent_id, "entry_id": absent_id, "envelope_sha256": "e" * 64},
+        {
+            "memory_id": present_id,
+            "entry_id": present_id,
+            "envelope_sha256": envelope_digest,
+            "chunk_index": 1,
+            "chunk_count": 2,
+            "chunk_content_sha256": child_digest,
+            "parent_content_sha256": "c" * 64,
+            "parent_packet_sha256": "d" * 64,
+            "idempotency_key": envelope["idempotency_key"],
+            "purge_after_utc": envelope["purge_after_utc"],
+        },
+    ]
+    child_metadata = {
+        "temporary": True,
+        "canonical": False,
+        "retention_verified": True,
+        "record_kind": "temporary_review_evidence_chunk",
+        "storage_format": module.TEMP_EVIDENCE_CHUNK_MANIFEST_SCHEMA,
+        "parent_content_sha256": "c" * 64,
+        "parent_packet_sha256": "d" * 64,
+        "chunk_index": 1,
+        "chunk_count": 2,
+        "chunk_content_sha256": child_digest,
+        "purge_after_utc": "2026-12-24T00:00:00Z",
+    }
+    record = {"memory_id": present_id, "content": envelope_content, "metadata": child_metadata}
+    deleted = set()
+    calls = []
+
+    def exact(memory_id, *, lookup_query=""):
+        if memory_id == absent_id or memory_id in deleted:
+            raise RuntimeError(f"exact lookup did not find {memory_id}")
+        return record
+
+    monkeypatch.setattr(module, "_memory_exact_result", exact)
+    monkeypatch.setattr(module, "_memory_record_content", lambda item, **_kwargs: item["content"])
+    monkeypatch.setattr(module, "_common_mcp_advertises_memory_tool", lambda _name: False)
+
+    def delete(memory_id, _entry_id, *, mcp_delete_available):
+        assert mcp_delete_available is False
+        calls.append(memory_id)
+        deleted.add(memory_id)
+        return {"found": True, "deleted": True}
+
+    monkeypatch.setattr(module, "_delete_temporary_evidence_record", delete)
+    completed = module.purge_partial_temporary_evidence(references)
+    assert calls == [present_id]
+    assert completed == [absent_id, present_id]
+
+
+def test_rest_delete_timeout_is_reported_as_ambiguous_and_not_replayed(monkeypatch):
+    calls = []
+
+    def api_timeout(path, _payload, *, timeout_s=None):
+        calls.append((path, timeout_s))
+        raise RuntimeError("Memory Fabric /memory/delete failed: TimeoutError: timed out")
+
+    monkeypatch.setattr(module, "_memory_api_json", api_timeout)
+    with pytest.raises(RuntimeError, match="outcome is ambiguous.*reconcile exact presence"):
+        module._delete_temporary_evidence_record(
+            "lg-temporary-exact-id", "lg-temporary-exact-id", mcp_delete_available=False
+        )
+    assert calls == [("/memory/delete", module.MEMORY_DELETE_API_TIMEOUT_S)]
 
